@@ -1,0 +1,47 @@
+name: Windows upgrade check
+on:
+  push:
+    branches: [check/windows-upgrade]
+permissions:
+  contents: read
+  actions: read
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  state:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: tools/upgrade-check
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Fetch both versions
+        shell: bash
+        run: |
+          mkdir old new pw
+          gh release download v0.1.104 -R KettuAI/Kettu -p 'Kettu-0.1.104-x64-setup.exe' -D old &
+          gh run download 51567836524 -R KettuAI/Kettu -n release-windows-latest -D new &
+          (cd pw && npm init -y >/dev/null && npm i --no-audit --no-fund playwright-core) &
+          wait
+      - name: Install the old one, keep a copy, install the new one over it
+        shell: pwsh
+        run: |
+          $at = "$env:LOCALAPPDATA\Programs\Kettu"
+          foreach ($d in 'old','new') {
+            $s = Get-ChildItem $d -Recurse -Filter '*-x64-setup.exe' | Select-Object -First 1
+            $p = Start-Process $s.FullName -ArgumentList '/S' -PassThru; if (-not $p.WaitForExit(240000)) { throw "$d did not finish" }
+            Start-Sleep 3; "$d exit $($p.ExitCode) $((Get-Item "$at\Kettu.exe").VersionInfo.ProductVersion)"
+            Copy-Item $at "$pwd\app-$d" -Recurse
+          }
+      - name: Start the old one, then the new one
+        shell: bash
+        run: PW_ROOT="$PWD/pw" node tools/upgrade-check/upgrade.mjs "$(cygpath -w "$PWD/app-old/Kettu.exe")" "$(cygpath -w "$PWD/app-new/Kettu.exe")"
+      - name: Press the window's close button
+        if: always()
+        shell: bash
+        run: node tools/upgrade-check/close.mjs "$(cygpath -w "$PWD/app-new/Kettu.exe")"
