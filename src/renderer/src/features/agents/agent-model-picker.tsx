@@ -5,11 +5,9 @@
 // that agent's card on the right; picking a model switches agent and model together.
 
 import { ChooseModelsRows } from '@renderer/components/providers/choose-models'
-import {
-  prefersReducedMotion,
-  usePrefersReducedMotion,
-  useSettingsStore,
-} from '@renderer/stores/settings'
+import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
+import { useAgentHiddenModels } from '@renderer/stores/host-scope'
+import { isModelChoiceHidden } from '@shared/hidden-models'
 import {
   memo,
   useCallback,
@@ -19,7 +17,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
   type ComponentProps,
   type KeyboardEvent,
   type ReactElement,
@@ -77,7 +74,6 @@ import {
   type ConfigOption,
   type SessionProviderView,
 } from '@shared/thread'
-import { GradientFloor } from '@renderer/components/affect/gradient-floor'
 import {
   ModelPicker,
   Swap,
@@ -85,11 +81,20 @@ import {
   type PickerSelect,
   type PickerToggle,
 } from '@renderer/components/affect/model-picker'
+import { AllModelsHiddenState } from '@renderer/features/agents/hidden-models-note'
+import {
+  modelHasReasoning,
+  overlayConfig,
+  resolveProviderProtocol,
+} from '@renderer/features/agents/model-picker-helpers'
+import {
+  ModelMenuLoading,
+  UltraGradientFloor,
+} from '@renderer/features/agents/ultra-gradient-floor'
 import { ShimmerText } from '@renderer/components/affect/shimmer-loader'
 import { AgentDotWrap, AgentMark } from '@renderer/components/agents/agent-mark'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
 import { useAgentDot } from '@renderer/components/agents/use-agent-dot'
-import { Spinner } from '@renderer/components/ui/spinner'
 import { SettingsGlyph } from '@renderer/features/account/avatar'
 import { harnessProblem } from '@renderer/features/agents/harness-problem'
 import { EffortAmbientGlow, EffortControl } from '@renderer/features/agents/effort-control'
@@ -204,12 +209,6 @@ import {
   useRecentMenuModels,
 } from '@renderer/stores/agent-providers'
 import { agentName as lookupAgentName } from '@renderer/stores/agents'
-import {
-  isPageHidden,
-  isWindowBlurred,
-  subscribePageVisibility,
-  subscribeWindowBlurred,
-} from '@renderer/lib/page-visibility'
 import { useBackLayer } from '@renderer/stores/back-layers'
 import { useOverlayPresence } from '@renderer/stores/overlays'
 import { refreshLimits } from '@renderer/stores/usage'
@@ -218,55 +217,6 @@ import { takeModelMenuRequest, useModelMenuRequest } from '@renderer/stores/mode
 import { openAgentSettings, openSettingsRow } from '@renderer/stores/view'
 
 const HOUR_MS = 60 * 60_000
-
-// Gradient stops come from theme tokens in affect.css (.kettu-ultra-floor).
-const ULTRA_STOPS: [string, string, string] = ['currentColor', 'currentColor', 'currentColor']
-
-function subscribeUltraPause(listener: () => void): () => void {
-  const unsubVisibility = subscribePageVisibility(listener)
-  const unsubBlur = subscribeWindowBlurred(listener)
-  let mo: MutationObserver | null = null
-  if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
-    mo = new MutationObserver(listener)
-    mo.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-page-hidden', 'data-window-blurred', 'data-reduce-motion'],
-    })
-  }
-  return () => {
-    unsubVisibility()
-    unsubBlur()
-    mo?.disconnect()
-  }
-}
-
-function isUltraPaused(): boolean {
-  if (typeof document === 'undefined') return false
-  const root = document.documentElement
-  return (
-    isPageHidden() ||
-    isWindowBlurred() ||
-    root.hasAttribute('data-page-hidden') ||
-    root.hasAttribute('data-window-blurred') ||
-    root.dataset.reduceMotion === 'always'
-  )
-}
-
-const getUltraServerPaused = (): boolean => false
-
-function UltraGradientFloor() {
-  const reduced = usePrefersReducedMotion()
-  const paused = useSyncExternalStore(subscribeUltraPause, isUltraPaused, getUltraServerPaused)
-  return (
-    <GradientFloor
-      className="kettu-ultra-floor"
-      colors={ULTRA_STOPS}
-      speed={reduced || paused ? 0 : 4}
-    />
-  )
-}
-
-const REASONING_MODEL_RE = /reasoner|thinking|\br1\b|\bo1\b|\bo3\b|\bo4\b/i
 const ROLES_SLOT = '__roles__'
 const ROLE_MODEL_PREFIX = 'role:'
 const ROLE_EXIT_ID = '__role_exit__'
@@ -396,47 +346,7 @@ const isEffortOption = (o: ConfigOption): o is SelectOption =>
 const isModelConfigSelect = (o: ConfigOption): o is SelectOption =>
   o.category === 'model_config' && isSelect(o)
 
-function modelHasReasoning(modelId: string | null | undefined, provider?: ModelProvider): boolean {
-  if (!modelId) return false
-  const listed = provider?.models.find((m) => m.id === modelId)
-  if (listed?.reasoning !== undefined) return listed.reasoning === true
-  return REASONING_MODEL_RE.test(modelId)
-}
-
-function resolveProviderProtocol(
-  harnessId: ReturnType<typeof harnessOf>,
-  activeProvider: SessionProviderView | null,
-  activeProviderRecord: ModelProvider | undefined,
-): ProviderProtocol {
-  if (activeProvider?.protocol) return activeProvider.protocol
-  if (activeProviderRecord) {
-    const protocol = routeUpstreamProtocol(resolveProviderRoute(harnessId, activeProviderRecord))
-    if (protocol) return protocol
-  }
-  return 'anthropic'
-}
-
-/** Loading placeholder shown while initial agents/options are still being discovered. */
-export function ModelMenuLoading() {
-  const { t } = useTranslation('composer')
-  return (
-    <span
-      role="status"
-      className="inline-flex h-7 animate-in items-center gap-1.5 px-1.5 text-[calc(13px*var(--ui-scale))] font-medium text-muted-foreground fade-in fill-mode-backwards delay-200 animation-duration-(--duration-base)"
-    >
-      <Spinner aria-hidden className="size-3.5 shrink-0" />
-      <span className="truncate shimmer">{t('controls.readingModels')}</span>
-    </span>
-  )
-}
-
-function overlayConfig(
-  base: readonly ConfigOption[],
-  overrides: Readonly<Record<string, string | boolean>> | undefined,
-): ConfigOption[] {
-  if (!overrides || Object.keys(overrides).length === 0) return [...base]
-  return base.map((opt) => (opt.id in overrides ? { ...opt, value: overrides[opt.id]! } : opt))
-}
+export { ModelMenuLoading }
 
 const NO_PROVIDERS: readonly ModelProvider[] = []
 const EMPTY_AGENT_IDS: readonly AgentId[] = []
@@ -858,12 +768,20 @@ export const AgentModelPicker = memo(function AgentModelPicker({
   const curSelectPicks = useSelectPicks(currentOptionHandler, currentPickScope)
   const curSwitchPicks = useSwitchPicks(currentOptionHandler, currentPickScope)
 
+  const activeHidden = useAgentHiddenModels(hostId, activeAgentId)
+  const keepCurrentHidden = surface !== 'newSession'
+  const hasExplicitBotModel = Boolean(botChoice?.model)
+
   const botOwnLists = useMemo(
     () =>
       isBotMode
-        ? modelLists(ownOptions?.config?.find(isModelOption)?.choices ?? [], botOwnModel)
+        ? modelLists(ownOptions?.config?.find(isModelOption)?.choices ?? [], botOwnModel, {
+            pinned: ownOptions?.pinned,
+            hidden: activeHidden,
+            keepCurrentHidden: hasExplicitBotModel,
+          })
         : null,
-    [isBotMode, ownOptions, botOwnModel],
+    [isBotMode, ownOptions, botOwnModel, activeHidden, hasExplicitBotModel],
   )
   const botOwnDial =
     isBotMode && currentEffortOpt
@@ -880,8 +798,17 @@ export const AgentModelPicker = memo(function AgentModelPicker({
         ? null
         : modelLists(currentModelOpt?.choices ?? [], curModelVal, {
             pinned: ownOptions?.pinned,
+            hidden: activeHidden,
+            keepCurrentHidden,
           }),
-    [isBotMode, currentModelOpt?.choices, curModelVal, ownOptions?.pinned],
+    [
+      isBotMode,
+      currentModelOpt?.choices,
+      curModelVal,
+      ownOptions?.pinned,
+      activeHidden,
+      keepCurrentHidden,
+    ],
   )
   const currentDial =
     !isBotMode && currentEffortOpt ? dialStops(currentEffortOpt, curEffortVal) : null
@@ -1104,11 +1031,17 @@ export const AgentModelPicker = memo(function AgentModelPicker({
         ? String(shownModelOpt.value)
         : undefined
 
+  const shownHidden = useAgentHiddenModels(hostId, shownId)
+  const preserveShownHidden =
+    keepCurrentHidden && viewingCurrent && (!isBotMode || Boolean(botChoice?.model))
+
   const shownLists = useMemo(
     () =>
       modelLists(shownModelOpt?.choices ?? [], shownModelValue, {
         pinned: shownOptions?.pinned,
         ...(isBotMode ? { recent: shownOptions?.recent } : {}),
+        hidden: shownHidden,
+        keepCurrentHidden: preserveShownHidden,
       }),
     [
       shownModelOpt?.choices,
@@ -1116,14 +1049,19 @@ export const AgentModelPicker = memo(function AgentModelPicker({
       shownOptions?.pinned,
       shownOptions?.recent,
       isBotMode,
+      shownHidden,
+      preserveShownHidden,
     ],
   )
 
   const [shownPins, shownRecent] = useMemo(() => {
+    const choices = shownModelOpt?.choices ?? []
     const rowsOf = (values: readonly string[] | undefined) =>
-      shownValues(shownModelOpt?.choices ?? [], values ?? [])
+      shownValues(choices, values ?? []).filter(
+        (id) => !isModelChoiceHidden(choices, shownHidden, id),
+      )
     return [rowsOf(shownOptions?.pinned), rowsOf(recentMenuModels)]
-  }, [shownModelOpt?.choices, shownOptions?.pinned, recentMenuModels])
+  }, [shownModelOpt?.choices, shownOptions?.pinned, recentMenuModels, shownHidden])
 
   const basePicker = useMemo<ReturnType<typeof pickerModels>>(
     () =>
@@ -1345,6 +1283,7 @@ export const AgentModelPicker = memo(function AgentModelPicker({
     order?: readonly string[]
     moreOrder?: readonly string[]
     hasFavorites?: boolean
+    hiddenProviderCount: number
   }>(() => {
     const isNativeModel = (m: PickerModel): boolean =>
       !isKettuManagedModelChoice(basePicker.byValue.get(m.id)?.choice ?? { value: m.id })
@@ -1353,8 +1292,11 @@ export const AgentModelPicker = memo(function AgentModelPicker({
         direct: basePicker.models.filter(isNativeModel),
         more: basePicker.more.filter(isNativeModel),
         sources: new Map(),
+        hiddenProviderCount: 0,
       }
     }
+    const hiddenProviderIds = new Set(shownHidden)
+    let hiddenProviderCount = 0
     const allRows: PickerModel[] = []
     const disambiguationItems: ModelDisambiguationItem[] = []
     // Where each row's model comes from: told in the card head, not by headings in the list.
@@ -1524,6 +1466,10 @@ export const AgentModelPicker = memo(function AgentModelPicker({
 
         const rowId = encodeProviderModelChoice(provider.id, entry.id)
         const isActiveRow = rowId === activeMenuSelectionId
+        if (hiddenProviderIds.has(rowId)) {
+          hiddenProviderCount++
+          if (!(preserveShownHidden && isActiveRow)) continue
+        }
         const successor = gone && isActiveRow ? modelSuccessor(provider, entry.id) : null
         if (!isDown && !gone && isNewInMenu(provider, entry, openedAt)) newIds.add(rowId)
         if (newIds.has(rowId) && entry.isNew) listedLater.add(rowId)
@@ -1676,25 +1622,31 @@ export const AgentModelPicker = memo(function AgentModelPicker({
         })
       }
       const directSet = new Set(direct.map((r) => r.id))
-      const more = allRows.filter((r) => !directSet.has(r.id))
-      return { direct, more, sources, moreOrder, hasFavorites: true }
+      const more = allRows.filter((r) => !directSet.has(r.id) && !hiddenProviderIds.has(r.id))
+      return { direct, more, sources, moreOrder, hasFavorites: true, hiddenProviderCount }
     }
 
     const ranked: PickerModel[] = []
     const rank = (row: PickerModel | undefined) => {
       if (row && !ranked.includes(row)) ranked.push(row)
     }
-    if (activeMenuSelectionId) rank(allRows.find((r) => r.id === activeMenuSelectionId))
+    const hiddenActiveRow =
+      activeMenuSelectionId && hiddenProviderIds.has(activeMenuSelectionId)
+        ? allRows.find((r) => r.id === activeMenuSelectionId)
+        : undefined
+    if (activeMenuSelectionId && !hiddenActiveRow) {
+      rank(allRows.find((r) => r.id === activeMenuSelectionId))
+    }
     allRows
-      .filter((row) => newIds.has(row.id))
+      .filter((row) => newIds.has(row.id) && !hiddenProviderIds.has(row.id))
       .slice(0, LEADING_NEW_MODELS)
       .forEach(rank)
     for (const recentId of shownRecent) {
-      rank(allRows.find((r) => r.id === recentId && !r.disabled))
+      rank(allRows.find((r) => r.id === recentId && !r.disabled && !hiddenProviderIds.has(r.id)))
     }
     const healthyGroups = new Map<string, PickerModel[]>()
     for (const row of allRows) {
-      if (row.disabled) continue
+      if (row.disabled || hiddenProviderIds.has(row.id)) continue
       const key = sources.get(row.id)?.key ?? ''
       healthyGroups.set(key, [...(healthyGroups.get(key) ?? []), row])
     }
@@ -1702,16 +1654,24 @@ export const AgentModelPicker = memo(function AgentModelPicker({
     for (let round = 0; round < longest; round++) {
       for (const list of healthyGroups.values()) rank(list[round])
     }
-    allRows.forEach(rank)
+    allRows.filter((r) => !hiddenProviderIds.has(r.id)).forEach(rank)
 
     const direct = ranked.slice(0, MAIN_MODELS)
+    if (hiddenActiveRow) {
+      direct.push({
+        ...hiddenActiveRow,
+        tag: t('controls.currentTag'),
+        separated: direct.length > 0,
+      })
+    }
     const more = ranked.slice(MAIN_MODELS)
     // New ones lead; the others keep their source's order (official first, then each provider)
     // whatever the card fills with.
     const order = allRows
+      .filter((r) => !hiddenProviderIds.has(r.id) || r.id === hiddenActiveRow?.id)
       .map((r) => r.id)
       .sort((a, b) => Number(newIds.has(b)) - Number(newIds.has(a)))
-    return { direct, more, sources, order, moreOrder, hasFavorites: false }
+    return { direct, more, sources, order, moreOrder, hasFavorites: false, hiddenProviderCount }
   }, [
     useGroupedMenu,
     isBotMode,
@@ -1736,6 +1696,8 @@ export const AgentModelPicker = memo(function AgentModelPicker({
     activeMenuSelectionId,
     shownRecent,
     shownPins,
+    shownHidden,
+    preserveShownHidden,
     retryingId,
     openedAt,
     hostId,
@@ -1743,6 +1705,8 @@ export const AgentModelPicker = memo(function AgentModelPicker({
     tSettings,
     t,
   ])
+  const shownHiddenCount =
+    (shownOfficialDisabled ? 0 : (shownLists.hiddenCount ?? 0)) + groupedSplit.hiddenProviderCount
   const searchMore = useMemo(
     () =>
       isOpen && useGroupedMenu && shownId
@@ -1752,8 +1716,10 @@ export const AgentModelPicker = memo(function AgentModelPicker({
   )
   const { moreNote, newerNote } = useModelNotes({
     hostId,
+    agentId: shownId,
     status: shownOfficialDisabled ? undefined : shownStatus,
     providers: useGroupedMenu ? boundItems : NO_PROVIDERS,
+    hiddenCount: shownHiddenCount,
     changeOpen,
   })
 
@@ -2214,6 +2180,22 @@ export const AgentModelPicker = memo(function AgentModelPicker({
             </button>
           )}
         </div>
+      )
+    }
+    if (
+      !reading &&
+      shownHiddenCount > 0 &&
+      (useGroupedMenu
+        ? groupedModels.length === 0 && groupedMore.length === 0
+        : basePicker.models.length === 0 && basePicker.more.length === 0)
+    ) {
+      return (
+        <AllModelsHiddenState
+          hostId={hostId}
+          status={shownStatus}
+          count={shownHiddenCount}
+          onLeave={() => changeOpen(false)}
+        />
       )
     }
     if (

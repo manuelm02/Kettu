@@ -73,10 +73,12 @@ export function pickerModels(
     }
   }
   const { models: shown, extra } = visibleMainModels(lists, cap)
-  const left = lists.all.filter((read) => !shown.includes(read))
+  const left = lists.more.filter((read) => !shown.includes(read))
   return {
     models: shown.map((read) =>
-      read === extra ? { ...row(read), tag: t('controls.currentTag'), separated: true } : row(read),
+      read === extra
+        ? { ...row(read), tag: t('controls.currentTag'), separated: shown.length > 1 }
+        : row(read),
     ),
     more: moreInOrder(left).map((read): PickerModel => {
       const group = lists.several && read.provider ? read.provider : undefined

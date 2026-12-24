@@ -197,6 +197,8 @@ function PinnedModelMenuGroup({
   hiddenAgentsList: string | null
 }) {
   const { t } = useTranslation('settings')
+  const { useSettingsStore } = useHostScope()
+  const hiddenByAgent = useSettingsStore((s) => s.settings.hiddenModels)
   if (!(agents === null || agents.length > 0 || hiddenAgents.length > 0)) return null
   return (
     <>
@@ -207,11 +209,15 @@ function PinnedModelMenuGroup({
           <DropdownMenuItem disabled>{t('general.lightModel.reading')}</DropdownMenuItem>
         )}
         {agents?.map((agent) => {
+          const prefix = `${agent.agentId}\0`
+          const keepModel = current.startsWith(prefix) ? current.slice(prefix.length) : null
           const groups = modelGroups(options[agent.agentId], {
             agentId: agent.agentId,
             providers: hostProviders,
             config: hostProviderConfigs[agent.agentId],
             officialLabel: t('agents.modelProviders.officialDefault'),
+            hiddenModels: hiddenByAgent[agent.agentId],
+            keepModel,
           })
           const cleared = clearedBoundProvidersFor(
             agent.agentId,

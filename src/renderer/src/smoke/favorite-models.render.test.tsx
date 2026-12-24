@@ -9,6 +9,7 @@ import type { HostRequest } from '@renderer/lib/host'
 import type { HostInfo } from '@shared/remote/host-admin'
 import type { AgentId, ConfigOption } from '@shared/thread'
 import { applyLanguage } from '@renderer/lib/i18n'
+import { modelLists, visibleMainModels } from '@renderer/features/session/composer/model-list'
 import { FavoriteModelsGroup } from '@renderer/features/settings/favorite-models'
 import * as sortable from '@renderer/features/sidebar/sortable-list'
 import { useAgentOptionsStore } from '@renderer/stores/agent-options'
@@ -109,6 +110,12 @@ async function mount(pinned: string[], shown: string[], info?: Partial<HostInfo>
 
 afterEach(() => {
   cleanup()
+  LOCAL_SCOPE.useSettingsStore.setState({
+    settings: {
+      ...LOCAL_SCOPE.useSettingsStore.getState().settings,
+      hiddenModels: {},
+    },
+  })
   vi.restoreAllMocks()
 })
 
@@ -171,5 +178,89 @@ describe('an older host that takes four favorite models', () => {
     })
     await newer.toggle('e')
     expect(newer.host.pinned).toEqual(['a', 'b', 'c', 'd', 'e'])
+  })
+})
+
+describe('per-agent hidden models in model lists and settings table', () => {
+  const choices = [
+    { value: 'opencode/claude-sonnet-4-5', name: 'opencode/Claude Sonnet 4.5' },
+    { value: 'opencode/gpt-5.4', name: 'opencode/GPT-5.4' },
+    { value: 'openrouter/legacy-mini', name: 'openrouter/Legacy Mini' },
+    { value: 'openrouter/unused-preview', name: 'openrouter/Unused Preview' },
+  ]
+
+  it('hides models from main and More models while preserving an existing session active model as Current', () => {
+    const hidden = ['openrouter/legacy-mini', 'openrouter/unused-preview']
+
+    // New session or switching models: hidden models are absent from main, more, and all.
+    const fresh = modelLists(choices, undefined, { hidden, keepCurrentHidden: false })
+    expect(fresh.all.map((m) => m.value)).toEqual([
+      'opencode/claude-sonnet-4-5',
+      'opencode/gpt-5.4',
+    ])
+    expect(fresh.more).toEqual([])
+    expect(fresh.hiddenCount).toBe(2)
+
+    // New session with a stale hidden default/remembered value does not resurrect it as chosen.
+    const newSessionWithHiddenDefault = modelLists(choices, 'openrouter/legacy-mini', {
+      hidden,
+      keepCurrentHidden: false,
+    })
+    expect(newSessionWithHiddenDefault.chosen).toBeNull()
+    expect(newSessionWithHiddenDefault.extra).toBeNull()
+
+    // Existing session explicitly using a hidden model keeps it identifiable as trailing extra (`Current`) without leaking into `more`.
+    const existingSession = modelLists(choices, 'openrouter/legacy-mini', {
+      hidden,
+      keepCurrentHidden: true,
+    })
+    expect(existingSession.chosen?.value).toBe('openrouter/legacy-mini')
+    expect(existingSession.hiddenChosen).toBe(true)
+    expect(existingSession.more).toEqual([])
+    const shown = visibleMainModels(existingSession)
+    expect(shown.extra?.value).toBe('openrouter/legacy-mini')
+    expect(shown.models.map((m) => m.value)).toEqual([
+      'opencode/claude-sonnet-4-5',
+      'opencode/gpt-5.4',
+      'openrouter/legacy-mini',
+    ])
+  })
+
+  it('preserves unseen favorites and unseen hidden models when hiding a shown favorite', async () => {
+    let savedHidden: string[] = ['unseen-hidden']
+    LOCAL_SCOPE.useSettingsStore.setState({
+      settings: {
+        ...LOCAL_SCOPE.useSettingsStore.getState().settings,
+        hiddenModels: { [AGENT]: [...savedHidden] },
+      },
+    })
+    vi.spyOn(LOCAL_SCOPE.useSettingsStore.getState(), 'update').mockImplementation(
+      async (patch) => {
+        if (patch.hiddenModels && AGENT in patch.hiddenModels) {
+          const entry = patch.hiddenModels[AGENT]
+          savedHidden = entry ? [...entry] : []
+          LOCAL_SCOPE.useSettingsStore.setState({
+            settings: {
+              ...LOCAL_SCOPE.useSettingsStore.getState().settings,
+              hiddenModels: savedHidden.length > 0 ? { [AGENT]: savedHidden } : {},
+            },
+          })
+        }
+      },
+    )
+
+    const table = await mount(['a', 'unseen-fav'], ['a', 'b', 'c'])
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Hide a from model menu' }))
+    })
+    table.publish()
+    expect(table.host.pinned).toEqual(['unseen-fav'])
+    expect(savedHidden).toEqual(['unseen-hidden', 'a'])
+
+    // Restore all hidden models via header button.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Show 1 hidden' }))
+    })
+    expect(savedHidden).toEqual([])
   })
 })

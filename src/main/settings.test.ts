@@ -382,6 +382,49 @@ describe('the mode new sessions start in', () => {
   })
 })
 
+describe('per-agent hidden models', () => {
+  it('persists, merges per agent, clears with null or empty list, and cleans up on removeAgent', async () => {
+    const store = await SettingsStore.load(dir)
+    expect(store.get().hiddenModels).toEqual({})
+
+    store.update({
+      hiddenModels: {
+        opencode: ['  openai/gpt-4o-mini ', 'anthropic/claude-3-haiku', 'openai/gpt-4o-mini'],
+        pi: ['openrouter/free-model'],
+      },
+    })
+    expect(store.get().hiddenModels).toEqual({
+      opencode: ['openai/gpt-4o-mini', 'anthropic/claude-3-haiku'],
+      pi: ['openrouter/free-model'],
+    })
+
+    // Updating one agent preserves others; null or [] clears that agent.
+    store.update({ hiddenModels: { opencode: [] } })
+    expect(store.get().hiddenModels).toEqual({ pi: ['openrouter/free-model'] })
+
+    store.update({ hiddenModels: { pi: null, 'claude-code~work': ['claude-haiku-4-5'] } })
+    expect(store.get().hiddenModels).toEqual({ 'claude-code~work': ['claude-haiku-4-5'] })
+
+    store.addAgent({
+      id: 'claude-code~work',
+      name: 'Work',
+      configDir: join(dir, 'claude-work'),
+      created: true,
+    })
+    store.removeAgent('claude-code~work')
+    expect(store.get().hiddenModels).toEqual({})
+
+    for (const bad of [
+      'not-an-object',
+      { 'unknown agent': ['m'] },
+      { opencode: [''] },
+      { opencode: ['bad\0id'] },
+    ]) {
+      expect(() => validateSettingsPatch({ hiddenModels: bad })).toThrow()
+    }
+  })
+})
+
 describe('the model of lightweight tasks', () => {
   const pinned = { mode: 'pinned', agentId: 'codex', model: 'gpt-5.5-mini' }
 

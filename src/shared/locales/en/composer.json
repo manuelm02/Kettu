@@ -200,6 +200,14 @@
     "needSession": {
       "text": "Open a {{agent}} session for new models",
       "open": "Open session"
+    },
+    "hiddenModels": {
+      "count_one": "{{count}} model hidden",
+      "count_other": "{{count}} models hidden",
+      "manage": "Manage models",
+      "allHiddenTitle": "All models are hidden",
+      "allHiddenDesc_one": "{{count}} model of {{agent}} is hidden from this menu.",
+      "allHiddenDesc_other": "All {{count}} models of {{agent}} are hidden from this menu."
     }
   },
   "heldOutside": {

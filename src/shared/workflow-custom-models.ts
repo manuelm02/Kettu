@@ -3,8 +3,8 @@
 
 import type { AgentOptions } from './agent-host'
 import { LIGHT_MODEL_CHARS } from './settings'
-import type { AgentId } from './thread'
-import type { CustomModelTier } from './workflow'
+import { isAgentId, type AgentId } from './thread'
+import { CUSTOM_MODEL_TIERS, type CustomModelTier } from './workflow'
 
 /** 与 settings-schema.ts 中 isWorkflowCustomModels 保持一致的单智能体自定义模型数量上限。 */
 export const MAX_CUSTOM_MODELS_PER_AGENT = 100
@@ -204,3 +204,43 @@ export function setWorkflowCustomModelTier(
 }
 
 export { isImeComposingKeyEvent } from './ime-guard'
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Validates persisted per-agent custom/relay model ID lists in `settings.workflow.customModels`. */
+export function checkWorkflowCustomModels(value: unknown, path: string): string | null {
+  if (!isRecord(value)) return `"${path}" must be an object of custom model lists`
+  for (const [agentId, list] of Object.entries(value)) {
+    if (!isAgentId(agentId)) return `"${path}.${agentId}" is not a valid agent id`
+    if (!Array.isArray(list) || list.length > MAX_CUSTOM_MODELS_PER_AGENT) {
+      return `"${path}.${agentId}" must be a list of at most ${MAX_CUSTOM_MODELS_PER_AGENT} model ids`
+    }
+    for (const item of list) {
+      if (
+        typeof item !== 'string' ||
+        item.trim() === '' ||
+        item.length > LIGHT_MODEL_CHARS ||
+        item.includes('\0')
+      ) {
+        return `"${path}.${agentId}" contains an invalid model id`
+      }
+    }
+  }
+  return null
+}
+
+/** Validates custom model tier mappings (`fast` | `balanced` | `strong`). */
+export function checkWorkflowCustomModelTiers(value: unknown, path: string): string | null {
+  if (!isRecord(value)) return `"${path}" must be an object of model tiers`
+  for (const [key, tier] of Object.entries(value)) {
+    if (key.trim() === '' || key.length > 260 || key.includes('\0')) {
+      return `"${path}" contains an invalid model key`
+    }
+    if (typeof tier !== 'string' || !(CUSTOM_MODEL_TIERS as readonly string[]).includes(tier)) {
+      return `"${path}.${key}" must be one of ${CUSTOM_MODEL_TIERS.join(', ')}`
+    }
+  }
+  return null
+}

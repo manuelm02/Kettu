@@ -45,7 +45,8 @@ const keyOf = (choice: PluginModelChoice | null): string =>
 
 export function ModelSetting({ setting, value, onCommit }: FieldProps) {
   const { t } = useTranslation(['marketplace', 'settings'])
-  const { hostId, useAgentsStore } = useHostScope()
+  const { hostId, useAgentsStore, useSettingsStore } = useHostScope()
+  const hiddenByAgent = useSettingsStore((s) => s.settings.hiddenModels)
   const agents = useAgentsStore(useShallow((s) => menuAgents(s.order, s.byId)))
   const options = useAgentOptionsStore((s) => optionsOn(s, hostId))
   const firstReads = useAgentOptionsStore((s) => s.firstReads)
@@ -62,6 +63,8 @@ export function ModelSetting({ setting, value, onCommit }: FieldProps) {
     providers,
     config: configs[agentId],
     officialLabel: t('settings:agents.modelProviders.officialDefault'),
+    hiddenModels: hiddenByAgent[agentId],
+    keepModel: choice && 'agent' in choice && choice.agent === agentId ? choice.model : null,
   })
   // An agent's models are read only once the menu opens, since a first read starts the agent.
   const readModels = useCallback(() => {

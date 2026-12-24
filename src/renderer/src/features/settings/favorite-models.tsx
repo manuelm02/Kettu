@@ -10,9 +10,13 @@ import {
 } from 'react'
 import {
   Add01Icon,
+  ArrowDown01Icon,
+  ArrowRight01Icon,
   Delete02Icon,
   DragDropVerticalIcon,
   RefreshIcon,
+  ViewIcon,
+  ViewOffSlashIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
@@ -29,6 +33,7 @@ import {
 } from '@shared/agent-providers'
 import { canonicalClaudeModel, isSyntheticClaudeGatewayAlias } from '@shared/agents'
 import { takesAutoCompact, type CompactSpec } from '@shared/auto-compact'
+import { isModelChoiceHidden, patchAgentHiddenModels } from '@shared/hidden-models'
 import { offeredProviderModels, providerModelsCleared } from '@shared/providers'
 import { LIGHT_MODEL_CHARS } from '@shared/settings'
 import type { AgentId } from '@shared/thread'
@@ -75,6 +80,7 @@ import { ValuePicker } from './auto-compact-rows'
 import { useAutoCompactState } from './use-auto-compact'
 import {
   ControlError,
+  FindField,
   IconAction,
   SetButton,
   SetInput,
@@ -106,6 +112,15 @@ const DEFERRED_MODEL_ROW_CLASS =
   'k-row shrink-0 [contain-intrinsic-size:auto_48px] [content-visibility:auto] focus-within:[content-visibility:visible] hover:[content-visibility:visible]'
 
 const JUST_NOW_MS = 60_000
+const SEARCH_MODELS_FROM = 8
+
+function matchesModelQuery(item: FavoriteModelItem, words: readonly string[]): boolean {
+  if (words.length === 0) return true
+  const hay = [item.name, item.short, item.value, item.under, item.sourceLabel]
+    .join(' ')
+    .toLocaleLowerCase()
+  return words.every((word) => hay.includes(word))
+}
 
 /** Reads the agent's own models again, and says when they were read. */
 function ReadModelsAgain({ status, readAt }: { status: AgentStatus; readAt: number | undefined }) {
@@ -162,10 +177,15 @@ export const FavoriteModelsGroup = memo(
     const customModelTiers = useSettingsStore(
       (s) => s.settings.workflow.customModelTiers ?? EMPTY_CUSTOM_MODEL_TIERS,
     )
+    const storedHidden = useSettingsStore(
+      (s) => s.settings.hiddenModels[status.id] ?? EMPTY_SAVED_MODELS,
+    )
     const savedCustomIds = customModels[status.id] ?? EMPTY_SAVED_MODELS
     const [applySettings, customError] = useApply()
     const [addingId, setAddingId] = useState(false)
     const [customDraft, setCustomDraft] = useState('')
+    const [query, setQuery] = useState('')
+    const [hiddenOpen, setHiddenOpen] = useState(false)
 
     useEffect(() => {
       if (hostId === null || loaded) return
@@ -297,13 +317,39 @@ export const FavoriteModelsGroup = memo(
       return map
     }, [compact.rows])
 
-    const { favorites, values, others, showSourceHeaders, otherGroups } = useMemo(() => {
-      const byValue = new Map(allItems.map((item) => [item.value, item]))
+    const queryWords = useMemo(
+      () => query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean),
+      [query],
+    )
+    const isFiltering = queryWords.length > 0
+
+    const {
+      shownFavorites,
+      values,
+      others,
+      hiddenItems,
+      shownHiddenItems,
+      showSourceHeaders,
+      otherGroups,
+    } = useMemo(() => {
+      const offeredChoices = choices ?? []
+      const isHidden = (value: string) => isModelChoiceHidden(offeredChoices, storedHidden, value)
+      const visibleItems = allItems.filter((item) => !isHidden(item.value))
+      const nextHidden = allItems.filter((item) => isHidden(item.value))
+      const byValue = new Map(visibleItems.map((item) => [item.value, item]))
       const nextFavorites = pinnedRows
         .flatMap((v) => byValue.get(v) ?? [])
         .slice(0, MAX_PINNED_MODELS)
       const favoriteSet = new Set(nextFavorites.map((item) => item.value))
-      const nextOthers = allItems.filter((item) => !favoriteSet.has(item.value))
+      const nextOthers = visibleItems.filter(
+        (item) => !favoriteSet.has(item.value) && matchesModelQuery(item, queryWords),
+      )
+      const filteredFavorites = isFiltering
+        ? nextFavorites.filter((item) => matchesModelQuery(item, queryWords))
+        : nextFavorites
+      const filteredHidden = isFiltering
+        ? nextHidden.filter((item) => matchesModelQuery(item, queryWords))
+        : nextHidden
       const distinctSources = new Set(allItems.map((item) => item.sourceKey)).size
       const grouped = distinctSources > 1
 
@@ -326,19 +372,22 @@ export const FavoriteModelsGroup = memo(
 
       return {
         favorites: nextFavorites,
+        shownFavorites: filteredFavorites,
         values: nextFavorites.map((item) => item.value),
         others: nextOthers,
+        hiddenItems: nextHidden,
+        shownHiddenItems: filteredHidden,
         showSourceHeaders: grouped,
         otherGroups: groups,
       }
-    }, [allItems, pinnedRows])
+    }, [allItems, choices, isFiltering, pinnedRows, queryWords, storedHidden])
 
     // The host was read and keeps nothing for the agent yet, so it has no favorite to lose.
     const unkept = loaded && !entry && !optionsUnread
-    const latest = useRef({ stored, pinned, values, unkept, choices })
+    const latest = useRef({ stored, pinned, values, unkept, choices, storedHidden })
     useLayoutEffect(() => {
-      latest.current = { stored, pinned, values, unkept, choices }
-    }, [stored, pinned, values, unkept, choices])
+      latest.current = { stored, pinned, values, unkept, choices, storedHidden }
+    }, [stored, pinned, values, unkept, choices, storedHidden])
 
     const save = useCallback((next: string[], send: () => Promise<void>) => {
       setError(null)
@@ -354,7 +403,15 @@ export const FavoriteModelsGroup = memo(
 
     const handleToggle = useCallback(
       (value: string, add: boolean) => {
-        const { pinned: all = [], choices: offered = [] } = latest.current
+        const {
+          pinned: all = [],
+          choices: offered = [],
+          storedHidden: currentHidden,
+        } = latest.current
+        if (add && isModelChoiceHidden(offered, currentHidden, value)) {
+          const nextHidden = patchAgentHiddenModels(currentHidden, [value], false, offered)
+          applySettings({ hiddenModels: { [status.id]: nextHidden } })
+        }
         // The favorite may be saved under another value of its model, or under both.
         const saved = keptAs(offered, all, value)
         const current = all.filter((v) => v !== value && !saved.includes(v))
@@ -371,8 +428,46 @@ export const FavoriteModelsGroup = memo(
               ).then(() => undefined),
         )
       },
-      [request, save, status.id],
+      [applySettings, request, save, status.id],
     )
+
+    const handleSetHidden = useCallback(
+      (targets: readonly string[], hide: boolean) => {
+        if (targets.length === 0) return
+        const {
+          pinned: all = [],
+          choices: offered = [],
+          storedHidden: currentHidden,
+        } = latest.current
+        if (hide && all.length > 0) {
+          const unpinValues = new Set<string>()
+          for (const target of targets) {
+            for (const match of keptAs(offered, all, target)) unpinValues.add(match)
+            if (all.includes(target)) unpinValues.add(target)
+          }
+          if (unpinValues.size > 0) {
+            const remaining = all.filter((v) => !unpinValues.has(v))
+            save(remaining, () =>
+              latest.current.unkept
+                ? request('agents.setPinnedModels', { agentId: status.id, models: remaining })
+                : Promise.all(
+                    [...unpinValues].map((model) =>
+                      request('agents.pinModel', { agentId: status.id, model, pinned: false }),
+                    ),
+                  ).then(() => undefined),
+            )
+          }
+        }
+        const nextHidden = patchAgentHiddenModels(currentHidden, targets, hide, offered)
+        applySettings({ hiddenModels: { [status.id]: nextHidden } })
+      },
+      [applySettings, request, save, status.id],
+    )
+
+    const restoreAllHidden = useCallback(() => {
+      setHiddenOpen(false)
+      applySettings({ hiddenModels: { [status.id]: null } })
+    }, [applySettings, status.id])
 
     const move = useCallback(
       (_from: number, to: number, value: string) => {
@@ -427,12 +522,21 @@ export const FavoriteModelsGroup = memo(
       })
     }
 
-    const showPinColumn = settable && allItems.length > 0
+    const hasModels = allItems.length > 0
+    const showPinColumn = settable && hasModels
+    const showHideCol = hasModels
+    const showSearch = allItems.length >= SEARCH_MODELS_FROM || query.trim() !== ''
     const showCustomIds = status.id !== 'fake-agent'
-    if (!showPinColumn && !hasCompact && !showCustomIds) return null
+    if (!hasModels && !hasCompact && !showCustomIds) return null
 
-    const pinnedCount = pinned?.length ?? 0
-    const full = pinnedCount >= maxPinned
+    const hiddenBadgeCount = hiddenItems.length > 0 ? hiddenItems.length : storedHidden.length
+    const noSearchResults =
+      isFiltering &&
+      shownFavorites.length === 0 &&
+      others.length === 0 &&
+      shownHiddenItems.length === 0
+    const showHiddenRows = isFiltering ? shownHiddenItems.length > 0 : hiddenOpen
+    const full = (pinned?.length ?? 0) >= maxPinned
     const fullText =
       maxPinned < MAX_PINNED_MODELS
         ? t('agents.favorites.fullOldHost', { count: maxPinned, max: MAX_PINNED_MODELS })
@@ -492,14 +596,23 @@ export const FavoriteModelsGroup = memo(
               id: FAVORITE_MODELS_ROW,
               label: groupTitle,
               description: groupDesc,
-              ...(showPinColumn && { count: `${pinnedCount} / ${maxPinned}` }),
-              actions: (!officialDisabled || showPinColumn) && (
+              ...(showPinColumn && { count: `${pinned?.length ?? 0} / ${maxPinned}` }),
+              actions: (!officialDisabled || showPinColumn || storedHidden.length > 0) && (
                 <>
                   {!officialDisabled && (
                     <ReadModelsAgain status={status} readAt={entry?.observedAt} />
                   )}
+                  {storedHidden.length > 0 && (
+                    <SetButton variant="ghost" onClick={restoreAllHidden}>
+                      {t('agents.models.showAllCount', { count: hiddenBadgeCount })}
+                    </SetButton>
+                  )}
                   {showPinColumn && (
-                    <SetButton variant="ghost" disabled={pinnedCount === 0} onClick={reset}>
+                    <SetButton
+                      variant="ghost"
+                      disabled={(pinned?.length ?? 0) === 0}
+                      onClick={reset}
+                    >
                       {t('agents.favorites.reset')}
                     </SetButton>
                   )}
@@ -514,24 +627,39 @@ export const FavoriteModelsGroup = memo(
           )}
         </div>
         <RowGroup>
-          {(showPinColumn || showCompactCol) && (
+          {showSearch && (
+            <div className="k-models-search">
+              <FindField
+                value={query}
+                onChange={setQuery}
+                label={t('agents.models.search', { count: allItems.length })}
+                clearLabel={t('agents.models.clearSearch')}
+                deferComposing
+              />
+            </div>
+          )}
+
+          {(showPinColumn || showCompactCol || showHideCol) && (
             <div
               className="k-models-head"
               data-pin={showPinColumn || undefined}
               data-compact={showCompactCol || undefined}
+              data-vis={showHideCol || undefined}
             >
               <span>{t('agents.models.columns.model')}</span>
               {showPinColumn && <span>{t('agents.models.columns.menuHome')}</span>}
               {showCompactCol && <span>{t('agents.models.columns.autoCompact')}</span>}
+              {showHideCol && <span aria-hidden />}
             </div>
           )}
 
-          {hasCompact && (
+          {hasCompact && !isFiltering && (
             <RowShell id="auto-compact">
               <div
                 className="k-models-row"
                 data-pin={showPinColumn || undefined}
                 data-compact="true"
+                data-vis={showHideCol || undefined}
               >
                 <div className="k-models-row__main">
                   <span aria-hidden className="k-sort-gap" />
@@ -562,18 +690,19 @@ export const FavoriteModelsGroup = memo(
                     />
                   ) : null}
                 </span>
+                {showHideCol && <span className="k-models-row__vis" aria-hidden />}
               </div>
             </RowShell>
           )}
 
-          {showPinColumn && favorites.length > 0 && (
+          {showPinColumn && shownFavorites.length > 0 && (
             <SortableList className="k-sort-rows" onMove={move}>
-              {favorites.map((item, index) => (
+              {shownFavorites.map((item, index) => (
                 <SortableGroup
                   key={item.value}
                   id={item.value}
                   index={index}
-                  disabled={false}
+                  disabled={isFiltering}
                   className="k-sort-row"
                 >
                   {(handleRef) => (
@@ -581,10 +710,13 @@ export const FavoriteModelsGroup = memo(
                       <ModelLine
                         item={item}
                         on
-                        handleRef={handleRef}
+                        showPinCol={showPinColumn}
+                        showHideCol={showHideCol}
+                        handleRef={isFiltering ? undefined : handleRef}
                         showCompactCol={showCompactCol}
                         compactCell={renderCompactCell(item.compactKey, item.name)}
                         onToggle={handleToggle}
+                        onSetHidden={(val, hide) => handleSetHidden([val], hide)}
                       />
                     </RowShell>
                   )}
@@ -593,13 +725,26 @@ export const FavoriteModelsGroup = memo(
             </SortableList>
           )}
 
-          {showPinColumn &&
+          {hasModels &&
             (showSourceHeaders
               ? otherGroups.map((group) => (
                   <div key={group.key} className="kmp-fav-group">
                     <div className="kmp-fav-group__h">
                       <span>{group.label}</span>
                       <small>{group.items.length}</small>
+                      <button
+                        type="button"
+                        className="kmp-link k-models-group-act"
+                        aria-label={t('agents.models.hideGroupNamed', { group: group.label })}
+                        onClick={() =>
+                          handleSetHidden(
+                            group.items.map((item) => item.value),
+                            true,
+                          )
+                        }
+                      >
+                        {t('agents.models.hideGroup')}
+                      </button>
                     </div>
                     {group.items.map((item) => (
                       <div key={item.value} className={DEFERRED_MODEL_ROW_CLASS}>
@@ -608,9 +753,12 @@ export const FavoriteModelsGroup = memo(
                           on={false}
                           full={full}
                           fullText={fullText}
+                          showPinCol={showPinColumn}
+                          showHideCol={showHideCol}
                           showCompactCol={showCompactCol}
                           compactCell={renderCompactCell(item.compactKey, item.name)}
                           onToggle={handleToggle}
+                          onSetHidden={(val, hide) => handleSetHidden([val], hide)}
                         />
                       </div>
                     ))}
@@ -623,12 +771,86 @@ export const FavoriteModelsGroup = memo(
                       on={false}
                       full={full}
                       fullText={fullText}
+                      showPinCol={showPinColumn}
+                      showHideCol={showHideCol}
                       showCompactCol={showCompactCol}
                       compactCell={renderCompactCell(item.compactKey, item.name)}
                       onToggle={handleToggle}
+                      onSetHidden={(val, hide) => handleSetHidden([val], hide)}
                     />
                   </div>
                 )))}
+
+          {shownHiddenItems.length > 0 && (
+            <div className="k-models-hidden">
+              <div className="k-models-hidden__head">
+                {isFiltering ? (
+                  <span className="k-models-hidden__title">
+                    <span>{t('agents.models.hiddenSection')}</span>
+                    <small>{shownHiddenItems.length}</small>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="k-models-hidden__toggle"
+                    aria-expanded={hiddenOpen}
+                    onClick={() => setHiddenOpen((open) => !open)}
+                  >
+                    <Icon icon={hiddenOpen ? ArrowDown01Icon : ArrowRight01Icon} size={13} />
+                    <span>{t('agents.models.hiddenSection')}</span>
+                    <small>{hiddenItems.length}</small>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="kmp-link k-models-group-act"
+                  onClick={() =>
+                    isFiltering
+                      ? handleSetHidden(
+                          shownHiddenItems.map((item) => item.value),
+                          false,
+                        )
+                      : restoreAllHidden()
+                  }
+                >
+                  {t('agents.models.showAll')}
+                </button>
+              </div>
+              {showHiddenRows &&
+                shownHiddenItems.map((item) => (
+                  <div key={`hidden:${item.value}`} className={DEFERRED_MODEL_ROW_CLASS}>
+                    <ModelLine
+                      item={item}
+                      on={false}
+                      hidden
+                      full={full}
+                      fullText={fullText}
+                      showPinCol={showPinColumn}
+                      showHideCol={showHideCol}
+                      showCompactCol={showCompactCol}
+                      compactCell={renderCompactCell(item.compactKey, item.name)}
+                      onToggle={handleToggle}
+                      onSetHidden={(val, hide) => handleSetHidden([val], hide)}
+                    />
+                  </div>
+                ))}
+            </div>
+          )}
+
+          {noSearchResults && (
+            <RowShell id="models-search-empty">
+              <div className="ui-sg-row">
+                <span className="ui-sg-label">
+                  <b>{t('agents.models.noSearchMatch', { query: query.trim() })}</b>
+                </span>
+                <span className="ui-sg-control">
+                  <SetButton variant="ghost" size="sm" onClick={() => setQuery('')}>
+                    {t('agents.models.clearSearch')}
+                  </SetButton>
+                </span>
+              </div>
+            </RowShell>
+          )}
 
           {savedCustomIds.map((modelId) => {
             const tier = customModelTiers[`${status.id}:${modelId}`] ?? null
@@ -821,25 +1043,33 @@ function CompactCustomPicker({
   )
 }
 
-/** A model's row inside the Models table: drag handle, icon, name, Menu home switch, auto-compact picker. */
+/** A model's row inside the Models table: drag handle, icon, name, Menu home switch, auto-compact picker, hide/show toggle. */
 const ModelLine = memo(function ModelLine({
   item,
   on,
+  hidden = false,
   full = false,
   fullText,
+  showPinCol,
+  showHideCol,
   showCompactCol,
   compactCell,
   handleRef,
   onToggle,
+  onSetHidden,
 }: {
   item: FavoriteModelItem
   on: boolean
+  hidden?: boolean
   full?: boolean
   fullText?: string
+  showPinCol: boolean
+  showHideCol: boolean
   showCompactCol: boolean
   compactCell: ReactNode
   handleRef?: (element: Element | null) => void
   onToggle: (value: string, add: boolean) => void
+  onSetHidden: (value: string, hide: boolean) => void
 }) {
   const { t } = useTranslation('settings')
   const move = t('agents.favorites.move', { name: item.name })
@@ -851,8 +1081,17 @@ const ModelLine = memo(function ModelLine({
       onChange={() => onToggle(item.value, !on)}
     />
   )
+  const visLabel = t(hidden ? 'agents.models.showModel' : 'agents.models.hideModel', {
+    name: item.name,
+  })
   return (
-    <div className="k-models-row" data-pin="true" data-compact={showCompactCol || undefined}>
+    <div
+      className="k-models-row"
+      data-pin={showPinCol || undefined}
+      data-compact={showCompactCol || undefined}
+      data-vis={showHideCol || undefined}
+      data-hidden={hidden || undefined}
+    >
       <div className="k-models-row__main">
         {handleRef ? (
           <button
@@ -875,17 +1114,28 @@ const ModelLine = memo(function ModelLine({
           {item.under && <small>{item.under}</small>}
         </span>
       </div>
-      <span className="k-models-row__pin">
-        {full ? (
-          <Tooltip>
-            <TooltipTrigger render={<span className="flex" />}>{control}</TooltipTrigger>
-            <TooltipContent>{fullText}</TooltipContent>
-          </Tooltip>
-        ) : (
-          control
-        )}
-      </span>
+      {showPinCol && (
+        <span className="k-models-row__pin">
+          {full ? (
+            <Tooltip>
+              <TooltipTrigger render={<span className="flex" />}>{control}</TooltipTrigger>
+              <TooltipContent>{fullText}</TooltipContent>
+            </Tooltip>
+          ) : (
+            control
+          )}
+        </span>
+      )}
       {showCompactCol && <span className="k-models-row__compact">{compactCell}</span>}
+      {showHideCol && (
+        <span className="k-models-row__vis">
+          <IconAction
+            label={visLabel}
+            icon={hidden ? ViewIcon : ViewOffSlashIcon}
+            onClick={() => onSetHidden(item.value, !hidden)}
+          />
+        </span>
+      )}
     </div>
   )
 })

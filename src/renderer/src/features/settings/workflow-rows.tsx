@@ -140,6 +140,7 @@ export function DefaultStepAgentChoice({ label }: { label: string }) {
   const customModels = useSettingsStore(
     (s) => s.settings.workflow.customModels ?? EMPTY_CUSTOM_MODELS,
   )
+  const hiddenByAgent = useSettingsStore((s) => s.settings.hiddenModels)
   const [apply, error] = useApply()
   const [customInput, setCustomInput] = useState('')
   const [effortInput, setEffortInput] = useState('')
@@ -250,6 +251,8 @@ export function DefaultStepAgentChoice({ label }: { label: string }) {
                   providers: hostProviders,
                   config: hostProviderConfigs[agent.id],
                   officialLabel: t('agents.modelProviders.officialDefault'),
+                  hiddenModels: hiddenByAgent[agent.id],
+                  keepModel: pinned?.agentId === agent.id ? pinned.model : null,
                 })
                 const cleared = clearedBoundProvidersFor(
                   agent.id,

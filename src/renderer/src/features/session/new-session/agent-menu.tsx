@@ -114,6 +114,7 @@ import {
   useHostModelProviders,
   type UsableBoundProvider,
 } from '@renderer/stores/agent-providers'
+import { useHostHiddenModels } from '@renderer/stores/host-scope'
 import {
   agentName,
   agentsOn,
@@ -268,6 +269,7 @@ export function AgentMenu({
   const [size, setSize] = useState<{ rail: number; height: number } | null>(null)
 
   const liveOwn = liveConfig && liveConfig.length > 0 ? liveConfig : undefined
+  const hiddenByAgent = useHostHiddenModels(hostId)
   const providerInfoById = useMemo(() => {
     const map = new Map<
       AgentId,
@@ -341,6 +343,9 @@ export function AgentMenu({
       const officialReads =
         rawOfficialChoices.length > 0 ? modelLists(rawOfficialChoices, undefined).all : undefined
 
+      const agentHiddenSet = hiddenByAgent[status.id]?.length
+        ? new Set(hiddenByAgent[status.id])
+        : null
       const providerChoices: NonNullable<ConfigOption['choices']> = []
       for (const { provider, binding } of usableBound) {
         const candidates = offeredProviderModels(provider)
@@ -352,6 +357,7 @@ export function AgentMenu({
               : []
         for (const m of list) {
           const encoded = encodeProviderModelChoice(provider.id, m.id)
+          if (agentHiddenSet?.has(encoded)) continue
           if (providerChoices.some((c) => c.value === encoded)) continue
           providerChoices.push({
             value: encoded,
@@ -553,6 +559,7 @@ export function AgentMenu({
     agentId,
     hostId,
     customModelsByAgent,
+    hiddenByAgent,
     hostProviders,
     providerById,
     tc,
@@ -565,7 +572,12 @@ export function AgentMenu({
       agentId: status.id,
       name: status.name,
       model: !info?.noModelSources && isSelect(model) ? model : null,
-      kept: { pinned: entry?.pinned, recent: entry?.recent },
+      kept: {
+        pinned: entry?.pinned,
+        recent: entry?.recent,
+        hidden: hiddenByAgent[status.id],
+        keepCurrentHidden: status.id === agentId && Boolean(values || liveOwn),
+      },
       choosable: canStart(status) && !info?.noModelSources,
     }
   })

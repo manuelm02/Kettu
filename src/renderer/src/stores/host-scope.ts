@@ -37,6 +37,12 @@ import {
   type SettingsFile,
   type SettingsPatch,
 } from '@shared/settings'
+import {
+  EMPTY_HIDDEN_MODELS,
+  mergeHiddenModelsPatch,
+  type HiddenModelsMap,
+  type HiddenModelsPatch,
+} from '@shared/hidden-models'
 import { filterValidAgentStatuses } from '@shared/agents'
 import { sortAgentIds, type AgentId, type HarnessId } from '@shared/thread'
 import type {
@@ -537,6 +543,23 @@ export function useHostDefaultAgent(hostId: string | null): {
   )
 }
 
+/** Reactive read of all per-agent hidden model lists on `hostId`. */
+export function useHostHiddenModels(hostId: string | null): SettingsFile['hiddenModels'] {
+  const scope = hostId === null ? LOCAL_SCOPE : hostScope(hostId)
+  return scope.useSettingsStore((s) => s.settings.hiddenModels)
+}
+
+/** Narrow reactive read of one agent's hidden model IDs on `hostId`. */
+export function useAgentHiddenModels(
+  hostId: string | null,
+  agentId: AgentId | null | undefined,
+): readonly string[] {
+  const scope = hostId === null ? LOCAL_SCOPE : hostScope(hostId)
+  return scope.useSettingsStore((s) =>
+    agentId ? (s.settings.hiddenModels[agentId] ?? EMPTY_HIDDEN_MODELS) : EMPTY_HIDDEN_MODELS,
+  )
+}
+
 /** Reactive read of a target host's default workspace policy for new project sessions. */
 export function useHostNewSessionWorkspace(hostId: string | null): NewSessionWorkspace {
   const scope = hostId === null ? LOCAL_SCOPE : hostScope(hostId)
@@ -746,6 +769,12 @@ function overlay(value: unknown, patch: unknown, key = ''): unknown {
     return overlayMarketplace(
       value as unknown as SettingsFile['marketplace'],
       patch as NonNullable<SettingsPatch['marketplace']>,
+    )
+  }
+  if (key === 'hiddenModels' && isRecord(patch)) {
+    return mergeHiddenModelsPatch(
+      isRecord(value) ? (value as HiddenModelsMap) : undefined,
+      patch as HiddenModelsPatch,
     )
   }
   if (key === 'proxy' || !isRecord(value) || !isRecord(patch)) return structuredClone(patch)

@@ -34,6 +34,7 @@ import { botPickerLevelsOn, resolveSavedModel } from '@renderer/lib/bot-ui-state
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { usableBoundProvidersFor, useHostModelProviders } from '@renderer/stores/agent-providers'
 import { agentsOn, useAgentsStore } from '@renderer/stores/agents'
+import { useHostHiddenModels } from '@renderer/stores/host-scope'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { isDelegatableAgentStatus } from './delegation'
 import { readDraftModelMentions, writeDraftModelMentions } from './drafts'
@@ -365,6 +366,7 @@ export function useModelMentionCandidates({
 }): readonly MatchedModelMentionCandidate[] {
   const active = enabled && query !== null && query.trim().length > 0 && agents.length > 0
   const hostOptions = useAgentOptionsStore((s) => (active ? optionsOn(s, hostId) : null))
+  const hiddenByAgent = useHostHiddenModels(hostId)
   const { providers: hostProviders, configs: hostProviderConfigs } = useHostModelProviders(hostId)
 
   return useMemo(() => {
@@ -374,6 +376,8 @@ export function useModelMentionCandidates({
     for (const status of agents) {
       const harnessId = harnessOf(status.id)
       const opts = hostOptions?.[status.id]
+      const agentHidden = hiddenByAgent[status.id]
+      const agentHiddenSet = agentHidden?.length ? new Set(agentHidden) : null
       const providerConfig = hostProviderConfigs[status.id]
       const officialDisabled =
         supportsModelProviders(harnessId) && providerConfig?.officialDisabled === true
@@ -382,7 +386,10 @@ export function useModelMentionCandidates({
       const modelChoices = !officialDisabled
         ? (opts?.config?.find(isModelOption)?.choices ?? [])
         : []
-      const lists = modelLists(modelChoices, undefined)
+      const lists = modelLists(modelChoices, undefined, {
+        hidden: agentHidden,
+        keepCurrentHidden: false,
+      })
 
       let addedForAgent = 0
       for (const model of lists.all) {
@@ -408,12 +415,14 @@ export function useModelMentionCandidates({
         const bound = usableBoundProvidersFor(harnessId, providerConfig, hostProviders)
         for (const item of bound) {
           for (const provModel of offeredProviderModels(item.provider)) {
+            const encodedId = encodeProviderModelChoice(item.provider.id, provModel.id)
+            if (agentHiddenSet?.has(encodedId)) continue
             candidates.push({
               agentId: status.id,
               agentName: status.name,
               harnessId,
               harnessName: status.harnessName,
-              modelId: encodeProviderModelChoice(item.provider.id, provModel.id),
+              modelId: encodedId,
               modelName: provModel.name || provModel.id,
               providerId: item.provider.id,
               providerName: item.provider.name,
@@ -439,7 +448,7 @@ export function useModelMentionCandidates({
     }
 
     return matchModelMentionCandidates(candidates, query, 10)
-  }, [active, agents, hostOptions, hostProviders, hostProviderConfigs, query])
+  }, [active, agents, hostOptions, hiddenByAgent, hostProviders, hostProviderConfigs, query])
 }
 
 /** Reads the current session's live config options (or New session's cached options) for ceiling calculation. */

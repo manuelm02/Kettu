@@ -1,4 +1,5 @@
 import { MAX_PINNED_MODELS } from '@shared/agent-host'
+import { hiddenCanonicalChoiceSet } from '@shared/hidden-models'
 import type { ConfigOption } from '@shared/thread'
 import { splitName } from './levels'
 
@@ -254,6 +255,10 @@ export interface KeptModels {
   /** The favorites, which the host keeps as pins, in the user's order. */
   pinned?: readonly string[]
   recent?: readonly string[]
+  /** Model choice values hidden from interactive menus for this agent. */
+  hidden?: readonly string[]
+  /** When false (such as New session), a hidden `current` model is not preserved as active. */
+  keepCurrentHidden?: boolean
 }
 
 export interface ModelLists {
@@ -273,6 +278,10 @@ export interface ModelLists {
   defaultValue: string | null
   /** Whether the main list comes from an explicit list (user favorites or agent scope). */
   hasFavorites: boolean
+  /** Whether `chosen` is currently hidden and kept only as this session's active model. */
+  hiddenChosen?: boolean
+  /** Number of offered models hidden by `kept.hidden`. */
+  hiddenCount?: number
 }
 
 /**
@@ -291,26 +300,31 @@ export function modelLists(
   limit: number = MAIN_MODELS,
 ): ModelLists {
   const cap = Math.max(1, limit)
-  const all = choices.filter((c) => !c.shownAs).map((c, i) => readModel(c, i))
-  markOlder(all)
-  const byValue = new Map(all.map((r) => [r.value, r]))
+  const fullAll = choices.filter((c) => !c.shownAs).map((c, i) => readModel(c, i))
+  markOlder(fullAll)
+  const fullByValue = new Map(fullAll.map((r) => [r.value, r]))
   for (const choice of choices) {
-    const row = choice.shownAs && !isDefaultChoice(choice) ? byValue.get(choice.shownAs) : null
+    const row = choice.shownAs && !isDefaultChoice(choice) ? fullByValue.get(choice.shownAs) : null
     if (row) row.alsoKnownAs = `${row.alsoKnownAs ?? ''} ${choice.name} ${choice.value}`.trim()
   }
-  const several = new Set(all.filter((r) => !r.isDefault).map((r) => r.provider)).size > 1
+  const hiddenSet = hiddenCanonicalChoiceSet(choices, kept.hidden)
+  const hiddenCount = hiddenSet.size > 0 ? fullAll.filter((r) => hiddenSet.has(r.value)).length : 0
+  const visibleAll = hiddenSet.size > 0 ? fullAll.filter((r) => !hiddenSet.has(r.value)) : fullAll
+  const byValue = new Map(visibleAll.map((r) => [r.value, r]))
+  const several = new Set(fullAll.filter((r) => !r.isDefault).map((r) => r.provider)).size > 1
   const picked: ModelRead[] = []
   const take = (read: ModelRead | undefined) => {
     if (read && picked.length < cap && !picked.includes(read)) picked.push(read)
   }
   const favorites = shownValues(choices, kept.pinned ?? []).flatMap((v) => byValue.get(v) ?? [])
   picked.push(...favorites.slice(0, MAX_PINNED_MODELS))
-  const featured = favorites.length === 0 ? all.filter((r) => r.choice.featured === true) : []
+  const featured =
+    favorites.length === 0 ? visibleAll.filter((r) => r.choice.featured === true) : []
   const self = (read: ModelRead) => read
   if (featured.length > 0) {
     picked.push(...featured)
   } else if (picked.length === 0) {
-    const currentModels = all.filter((r) => !r.older)
+    const currentModels = visibleAll.filter((r) => !r.older)
     if (several)
       for (const value of shownValues(choices, kept.recent ?? [])) take(byValue.get(value))
     else
@@ -320,37 +334,46 @@ export function modelLists(
       ).forEach(take)
     currentModels.forEach(take)
     // An agent that marks every model older still gets a main list.
-    if (picked.length === 0) all.forEach(take)
+    if (picked.length === 0) visibleAll.forEach(take)
   }
   const hasExplicit = favorites.length > 0 || featured.length > 0
   const main = hasExplicit ? picked : sortByFamily(picked, self)
   const chosenValue = shownValue(choices, current)
-  const chosen = all.find((r) => r.value === chosenValue) ?? null
+  const rawChosen = fullAll.find((r) => r.value === chosenValue) ?? null
+  const hiddenChosen = Boolean(
+    rawChosen && hiddenSet.has(rawChosen.value) && kept.keepCurrentHidden !== false,
+  )
+  const chosen = hiddenChosen
+    ? rawChosen
+    : (visibleAll.find((r) => r.value === chosenValue) ?? null)
+  const all = hiddenChosen && rawChosen ? [...visibleAll, rawChosen] : visibleAll
   const shownAs = choices.find((c) => c.shownAs && isDefaultChoice(c))?.shownAs ?? null
   return {
     all,
     main,
     chosen,
     extra: chosen && !main.includes(chosen) ? chosen : null,
-    more: all.filter((r) => !main.includes(r)),
+    more: visibleAll.filter((r) => !main.includes(r)),
     several,
     defaultValue: shownAs && byValue.has(shownAs) ? shownAs : null,
     hasFavorites: hasExplicit,
+    hiddenChosen,
+    hiddenCount,
   }
 }
 
 /**
- * Primary rows shown in a model menu before More models. When the user has pinned favorites,
- * keeps all of them in their configured order and appends an unpinned active model as a temporary
- * trailing row; in auto mode caps the primary list at `limit`.
+ * Primary rows shown in a model menu before More models. When the user has pinned favorites or the
+ * active session uses a hidden model, keeps all visible primary rows in order and appends the
+ * active model as a temporary trailing row; in auto mode caps the primary list at `limit`.
  */
 export function visibleMainModels(
-  lists: Pick<ModelLists, 'main' | 'extra' | 'hasFavorites'>,
+  lists: Pick<ModelLists, 'main' | 'extra' | 'hasFavorites' | 'hiddenChosen'>,
   limit: number = MAIN_MODELS,
 ): { models: ModelRead[]; extra: ModelRead | null } {
   const cap = Math.max(1, limit)
   if (!lists.extra) return { models: lists.main, extra: null }
-  if (lists.hasFavorites) {
+  if (lists.hasFavorites || lists.hiddenChosen) {
     return { models: [...lists.main, lists.extra], extra: lists.extra }
   }
   return { models: [...lists.main.slice(0, cap - 1), lists.extra], extra: null }

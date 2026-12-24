@@ -140,6 +140,7 @@ export const HOST_SETTING_KEYS = {
   mcp: 'all',
   marketplace: 'all',
   startModes: 'all',
+  hiddenModels: 'all',
   idleSessions: 'all',
   workflow: 'all',
   startedSessions: 'all',
@@ -253,6 +254,8 @@ export interface HostSettingsPart {
   mcp: SettingsFile['mcp']
   marketplace: SettingsFile['marketplace']
   startModes: SettingsFile['startModes']
+  /** Per-agent hidden model choice IDs; absent from older hosts (defaults to {}). */
+  hiddenModels?: SettingsFile['hiddenModels']
   idleSessions: SettingsFile['idleSessions']
   workflow: Pick<SettingsFile['workflow'], 'maxWorkingSteps'> & {
     /** Workflow 功能总开关；旧版宿主缺省时默认开启。 */

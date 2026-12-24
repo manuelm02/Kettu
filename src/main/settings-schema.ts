@@ -137,6 +137,11 @@ import {
   DEFAULT_AGENT_UNSET,
 } from '@shared/settings'
 import { isSidebarOrder, isSidebarPageList } from '@shared/sidebar-pages'
+import {
+  checkHiddenModelsPatch,
+  mergeHiddenModelsPatch,
+  readStoredHiddenModels,
+} from '@shared/hidden-models'
 import { isComputerApp, isStopShortcut } from '@shared/computer-use'
 import { REMOTE_DESKTOP_QUALITIES } from '@shared/remote-desktop'
 import { sanitizeHostWorkspaces, validateHostWorkspaces } from '@shared/host-workspaces'
@@ -200,10 +205,13 @@ import {
 import { THEME_ID, THEME_MIX_PARTS } from '@shared/themes'
 import {
   canRunWorkflowSteps,
-  CUSTOM_MODEL_TIERS,
   DEFAULT_WORKFLOW_STEP_AGENT,
   WORKING_STEP_LIMITS,
 } from '@shared/workflow'
+import {
+  checkWorkflowCustomModels,
+  checkWorkflowCustomModelTiers,
+} from '@shared/workflow-custom-models'
 import { isAbsolutePath } from '../agent-host/paths'
 import {
   validateScratchRootOnDisk,
@@ -341,42 +349,6 @@ const isWorkflowDefaultStepAgent: Check = (value, path) => {
       effort.includes('\0'))
   ) {
     return problem
-  }
-  return null
-}
-
-/** 校验各 Agent 持久化的自定义/中转模型 ID 列表。 */
-const isWorkflowCustomModels: Check = (value, path) => {
-  if (!isRecord(value)) return `"${path}" must be an object of custom model lists`
-  for (const [agentId, list] of Object.entries(value)) {
-    if (!isAgentId(agentId)) return `"${path}.${agentId}" is not a valid agent id`
-    if (!Array.isArray(list) || list.length > 100) {
-      return `"${path}.${agentId}" must be a list of at most 100 model ids`
-    }
-    for (const item of list) {
-      if (
-        typeof item !== 'string' ||
-        item.trim() === '' ||
-        item.length > LIGHT_MODEL_CHARS ||
-        item.includes('\0')
-      ) {
-        return `"${path}.${agentId}" contains an invalid model id`
-      }
-    }
-  }
-  return null
-}
-
-/** 校验自定义模型的能力档位映射（fast / balanced / strong）。 */
-const isWorkflowCustomModelTiers: Check = (value, path) => {
-  if (!isRecord(value)) return `"${path}" must be an object of model tiers`
-  for (const [key, tier] of Object.entries(value)) {
-    if (key.trim() === '' || key.length > 260 || key.includes('\0')) {
-      return `"${path}" contains an invalid model key`
-    }
-    if (typeof tier !== 'string' || !(CUSTOM_MODEL_TIERS as readonly string[]).includes(tier)) {
-      return `"${path}.${key}" must be one of ${CUSTOM_MODEL_TIERS.join(', ')}`
-    }
   }
   return null
 }
@@ -1034,8 +1006,8 @@ const SECTION_FIELDS = {
     enabled: isBoolean,
     maxWorkingSteps: oneOf(...WORKING_STEP_LIMITS),
     defaultStepAgent: isWorkflowDefaultStepAgent,
-    customModels: isWorkflowCustomModels,
-    customModelTiers: isWorkflowCustomModelTiers,
+    customModels: checkWorkflowCustomModels,
+    customModelTiers: checkWorkflowCustomModelTiers,
   },
   startedSessions: {
     working: isStartedLimitValue,
@@ -2656,6 +2628,9 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
     } else if (section === 'startModes') {
       const problem = checkStartModes(value, 'startModes')
       if (problem) problems.push(problem)
+    } else if (section === 'hiddenModels') {
+      const problem = checkHiddenModelsPatch(value, 'hiddenModels')
+      if (problem) problems.push(problem)
     } else if (section === 'remote') {
       checkRemote(value, problems)
     } else if (section === 'terminal') {
@@ -2995,6 +2970,10 @@ export function mergeSettings(
       else startModes[id] = mode
     }
   }
+  if (patch.hiddenModels) {
+    next.hiddenModels = mergeHiddenModelsPatch(current.hiddenModels, patch.hiddenModels)
+    cloned.add('hiddenModels')
+  }
   if (patch.agents) {
     const agents = edit('agents')
     for (const harnessId of Object.keys(patch.agents) as HarnessId[]) {
@@ -3329,6 +3308,7 @@ export function withMovedAgent(
   next.agentOrder = next.agentOrder.filter((id) => id !== agentId)
   delete next.agentProxies[agentId]
   delete next.startModes[agentId]
+  delete next.hiddenModels[agentId]
   if (next.general.defaultAgent === agentId) next.general.defaultAgent = null
   if (
     next.general.thinkingTranslationModel.mode === 'pinned' &&
@@ -3593,6 +3573,9 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
     else settings.hostWorkspaces = sanitizeHostWorkspaces(raw.hostWorkspaces)
   }
   if (raw.startModes !== undefined) settings.startModes = readStartModes(raw.startModes, problems)
+  if (raw.hiddenModels !== undefined) {
+    settings.hiddenModels = readStoredHiddenModels(raw.hiddenModels, problems)
+  }
   if (raw.remote !== undefined) {
     if (!isRecord(raw.remote)) problems.push('"remote" must be an object')
     else settings.remote = readRemote(raw.remote, problems)
@@ -4109,6 +4092,7 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     cli: resolveCliSettings(settings.cli ?? DEFAULT_CLI_SETTINGS),
     marketplace: structuredClone(settings.marketplace),
     startModes: { ...settings.startModes },
+    hiddenModels: structuredClone(settings.hiddenModels),
     idleSessions: { ...settings.idleSessions },
     workflow: structuredClone(settings.workflow),
     startedSessions: { ...settings.startedSessions },
@@ -4174,6 +4158,7 @@ const HOST_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   'cli',
   'marketplace',
   'startModes',
+  'hiddenModels',
   'idleSessions',
   'workflow',
   'startedSessions',

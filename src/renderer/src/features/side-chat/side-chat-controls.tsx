@@ -40,6 +40,7 @@ import { resolveProviderChoiceLabel } from '@renderer/features/session/new-sessi
 import { PaneIcon } from '@renderer/features/shell/panel-button'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { useHostModelProviders } from '@renderer/stores/agent-providers'
+import { useHostHiddenModels } from '@renderer/stores/host-scope'
 import { agentName } from '@renderer/stores/agents'
 import {
   resetSideOverride,
@@ -90,6 +91,7 @@ export const SideChatControls = memo(function SideChatControls({
   const { t: tc } = useTranslation('composer')
   const levelName = useLevelName()
   const allOptions = useAgentOptionsStore((s) => optionsOn(s, hostId))
+  const hiddenByAgent = useHostHiddenModels(hostId)
   const { providers: hostProviders, configs: hostProviderConfigs } = useHostModelProviders(hostId)
   const providerById = useMemo(
     () => new Map(hostProviders.map((provider) => [provider.id, provider])),
@@ -127,13 +129,15 @@ export const SideChatControls = memo(function SideChatControls({
       ? ownModelOption.value
       : undefined
 
+  const ownHidden = hiddenByAgent[sessionAgentId]
   const ownSessionLists = useMemo(
     () =>
       modelLists(ownModelOption?.choices ?? [], ownActiveModelValue, {
         pinned: ownCached?.pinned,
         recent: ownCached?.recent,
+        hidden: ownHidden,
       }),
-    [ownModelOption?.choices, ownActiveModelValue, ownCached?.pinned, ownCached?.recent],
+    [ownModelOption?.choices, ownActiveModelValue, ownCached?.pinned, ownCached?.recent, ownHidden],
   )
   const ownActiveShortName = shortModelName(
     ownSessionLists.chosen,
@@ -146,7 +150,7 @@ export const SideChatControls = memo(function SideChatControls({
       modelLists(
         ownModels.officialChoices,
         isOwnAgent && override.model ? override.model : ownActiveModelValue,
-        { pinned: ownCached?.pinned, recent: ownCached?.recent },
+        { pinned: ownCached?.pinned, recent: ownCached?.recent, hidden: ownHidden },
       ),
     [
       ownModels.officialChoices,
@@ -155,6 +159,7 @@ export const SideChatControls = memo(function SideChatControls({
       ownActiveModelValue,
       ownCached?.pinned,
       ownCached?.recent,
+      ownHidden,
     ],
   )
   const ownProviderLists = useMemo(
@@ -162,8 +167,9 @@ export const SideChatControls = memo(function SideChatControls({
       modelLists(
         ownModels.providerChoices,
         isOwnAgent && override.model ? override.model : ownActiveModelValue,
+        { hidden: ownHidden },
       ),
-    [ownModels.providerChoices, isOwnAgent, override.model, ownActiveModelValue],
+    [ownModels.providerChoices, isOwnAgent, override.model, ownActiveModelValue, ownHidden],
   )
   const ownProviderGroups = useMemo(
     () => groupByProvider(ownProviderLists.all),
@@ -193,13 +199,21 @@ export const SideChatControls = memo(function SideChatControls({
           ? targetModelOption.value
           : null)
 
+  const targetHidden = effectiveAgent ? hiddenByAgent[effectiveAgent] : undefined
   const targetLists = useMemo(
     () =>
       modelLists(targetModels?.allChoices ?? [], effectiveModelValue ?? undefined, {
         pinned: targetCached?.pinned,
         recent: targetCached?.recent,
+        hidden: targetHidden,
       }),
-    [targetModels?.allChoices, effectiveModelValue, targetCached?.pinned, targetCached?.recent],
+    [
+      targetModels?.allChoices,
+      effectiveModelValue,
+      targetCached?.pinned,
+      targetCached?.recent,
+      targetHidden,
+    ],
   )
 
   const resolveEffortFor = (
@@ -626,11 +640,14 @@ export const SideChatControls = memo(function SideChatControls({
                         ? modelLists(otherModels.officialChoices, otherSelected, {
                             pinned: allOptions[other.agentId]?.pinned,
                             recent: allOptions[other.agentId]?.recent,
+                            hidden: hiddenByAgent[other.agentId],
                           })
                         : null
                     const otherProviderLists =
                       otherModels.providerChoices.length > 0
-                        ? modelLists(otherModels.providerChoices, otherSelected)
+                        ? modelLists(otherModels.providerChoices, otherSelected, {
+                            hidden: hiddenByAgent[other.agentId],
+                          })
                         : null
                     const activeOther = override.agentId === other.agentId
                     const hasSubModels =

@@ -92,6 +92,14 @@
 :is(.kettu-settings, .kettu-sd) .k-models-row[data-pin] {
   grid-template-columns: minmax(0, 1fr) calc(140px * var(--ui-scale));
 }
+:is(.kettu-settings, .kettu-sd) .k-models-head[data-vis]:not([data-pin]):not([data-compact]),
+:is(.kettu-settings, .kettu-sd) .k-models-row[data-vis]:not([data-pin]):not([data-compact]) {
+  grid-template-columns: minmax(0, 1fr) calc(30px * var(--ui-scale));
+}
+:is(.kettu-settings, .kettu-sd) .k-models-head[data-pin][data-vis]:not([data-compact]),
+:is(.kettu-settings, .kettu-sd) .k-models-row[data-pin][data-vis]:not([data-compact]) {
+  grid-template-columns: minmax(0, 1fr) calc(116px * var(--ui-scale)) calc(30px * var(--ui-scale));
+}
 /* A custom model's delete button has a column of its own unless there is an auto-compact one. */
 :is(.kettu-settings, .kettu-sd) .k-models-row[data-pin][data-custom] {
   grid-template-columns: minmax(0, 1fr) calc(140px * var(--ui-scale)) auto;
@@ -100,9 +108,21 @@
 :is(.kettu-settings, .kettu-sd) .k-models-row[data-compact] {
   grid-template-columns: minmax(0, 1fr) calc(156px * var(--ui-scale));
 }
+:is(.kettu-settings, .kettu-sd) .k-models-head[data-compact][data-vis]:not([data-pin]),
+:is(.kettu-settings, .kettu-sd) .k-models-row[data-compact][data-vis]:not([data-pin]) {
+  grid-template-columns: minmax(0, 1fr) calc(156px * var(--ui-scale)) calc(30px * var(--ui-scale));
+}
 :is(.kettu-settings, .kettu-sd) .k-models-head[data-pin][data-compact],
 :is(.kettu-settings, .kettu-sd) .k-models-row[data-pin][data-compact] {
   grid-template-columns: minmax(0, 1fr) calc(140px * var(--ui-scale)) calc(156px * var(--ui-scale));
+}
+:is(.kettu-settings, .kettu-sd) .k-models-head[data-pin][data-compact][data-vis],
+:is(.kettu-settings, .kettu-sd) .k-models-row[data-pin][data-compact][data-vis] {
+  grid-template-columns:
+    minmax(0, 1fr)
+    calc(116px * var(--ui-scale))
+    calc(156px * var(--ui-scale))
+    calc(30px * var(--ui-scale));
 }
 :is(.kettu-settings, .kettu-sd) .k-models-head {
   padding-top: 9px;
@@ -132,11 +152,60 @@
   gap: var(--space-2);
 }
 :is(.kettu-settings, .kettu-sd) .k-models-row__pin,
-:is(.kettu-settings, .kettu-sd) .k-models-row__compact {
+:is(.kettu-settings, .kettu-sd) .k-models-row__compact,
+:is(.kettu-settings, .kettu-sd) .k-models-row__vis {
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
+}
+:is(.kettu-settings, .kettu-sd) .k-models-row[data-hidden] .k-models-row__main {
+  opacity: 0.62;
+}
+:is(.kettu-settings, .kettu-sd) .k-models-search {
+  padding: 10px 14px 8px;
+  border-bottom: var(--border-width) solid var(--line);
+}
+:is(.kettu-settings, .kettu-sd) .k-models-search > .k-find {
+  width: 100%;
+}
+:is(.kettu-settings, .kettu-sd) .k-models-group-act {
+  margin-left: auto;
+}
+:is(.kettu-settings, .kettu-sd) .k-models-hidden {
+  border-top: var(--border-width) solid var(--line);
+}
+:is(.kettu-settings, .kettu-sd) .k-models-hidden__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 8px 14px;
+  background: color-mix(in srgb, var(--bg-subtle) 55%, transparent);
+}
+:is(.kettu-settings, .kettu-sd) .k-models-hidden__toggle,
+:is(.kettu-settings, .kettu-sd) .k-models-hidden__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: calc(12px * var(--ui-scale));
+  font-weight: var(--weight-medium);
+  color: var(--muted);
+}
+:is(.kettu-settings, .kettu-sd) .k-models-hidden__toggle {
+  cursor: pointer;
+}
+:is(.kettu-settings, .kettu-sd) .k-models-hidden__toggle:hover {
+  color: var(--ink);
+}
+:is(.kettu-settings, .kettu-sd) :is(.k-models-hidden__toggle, .k-models-hidden__title) small {
+  font-size: calc(11px * var(--ui-scale));
+  font-weight: var(--weight-normal);
+  font-variant-numeric: tabular-nums;
 }
 :is(.kettu-settings, .kettu-sd) .k-models-row__pin > .ui-as-anchor,
 :is(.kettu-settings, .kettu-sd) .k-models-row__pin .ui-ss-select.k-select {
@@ -191,6 +260,9 @@
   :is(.kettu-settings, .kettu-sd) .k-models-row[data-pin][data-compact] {
     grid-template-columns: minmax(0, 1fr) auto;
   }
+  :is(.kettu-settings, .kettu-sd) .k-models-row[data-pin][data-compact][data-vis] {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
   :is(.kettu-settings, .kettu-sd)
     .k-models-row[data-pin][data-compact]
     .k-models-row__pin
@@ -201,6 +273,12 @@
     grid-column: 1 / -1;
     justify-content: flex-start;
     padding-left: 28px;
+  }
+  :is(.kettu-settings, .kettu-sd)
+    .k-models-row[data-pin][data-compact][data-vis]
+    .k-models-row__vis {
+    grid-row: 1;
+    grid-column: 3;
   }
 }
 

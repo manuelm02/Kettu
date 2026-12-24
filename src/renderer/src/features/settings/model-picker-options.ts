@@ -1,5 +1,6 @@
 import type { AgentOptions } from '@shared/agent-host'
 import { harnessOf } from '@shared/agents'
+import { isModelChoiceHidden } from '@shared/hidden-models'
 import {
   decodeProviderModelChoice,
   encodeProviderModelChoice,
@@ -49,6 +50,10 @@ export interface AgentModelProviderContext {
   config?: AgentProvidersConfig | null
   /** Localized source label for official models when colliding with provider models. */
   officialLabel?: string
+  /** Optional hidden model choice IDs for this agent. */
+  hiddenModels?: readonly string[]
+  /** Optional currently selected/pinned model choice ID to keep visible even if hidden. */
+  keepModel?: string | null
 }
 
 interface RawSettingsGroup {
@@ -78,8 +83,14 @@ export function modelGroups(
   const rawGroups: RawSettingsGroup[] = []
 
   const option = options?.config.find((o) => o.category === 'model' && o.type === 'select')
-  const rawOfficialChoices = (option?.choices ?? []).filter(
-    (choice) => choice.shownAs === undefined && !isKettuManagedModelChoice(choice),
+  const allChoices = option?.choices ?? []
+  const hidden = providerCtx?.hiddenModels
+  const keptRow = providerCtx?.keepModel ? rowValue(options, providerCtx.keepModel) : null
+  const rawOfficialChoices = allChoices.filter(
+    (choice) =>
+      choice.shownAs === undefined &&
+      !isKettuManagedModelChoice(choice) &&
+      (choice.value === keptRow || !isModelChoiceHidden(allChoices, hidden, choice.value)),
   )
   const officialReads =
     rawOfficialChoices.length > 0 ? modelLists(rawOfficialChoices, undefined).all : undefined
@@ -108,6 +119,7 @@ export function modelGroups(
 
   if (providerCtx && harnessId && providerSupported && providerCtx.config?.bindings.length) {
     const byId = new Map(providerCtx.providers.map((p) => [p.id, p]))
+    const hiddenSet = hidden?.length ? new Set(hidden) : null
     for (const binding of providerCtx.config.bindings) {
       const provider = byId.get(binding.providerId)
       if (!provider || providerModelsCleared(provider)) continue
@@ -119,7 +131,11 @@ export function modelGroups(
           : binding.mainModel?.trim()
             ? [{ id: binding.mainModel.trim(), name: binding.mainModel.trim() }]
             : []
-      ).filter((m) => protocolsForModel(harnessId, m.id).length > 0)
+      ).filter((m) => {
+        if (protocolsForModel(harnessId, m.id).length === 0) return false
+        const encoded = encodeProviderModelChoice(provider.id, m.id)
+        return encoded === keptRow || !hiddenSet?.has(encoded)
+      })
       if (list.length === 0) continue
       const host = hostOfEndpoints(provider.endpoints)
       rawGroups.push({
@@ -209,7 +225,10 @@ export function modelName(
   model: string,
   providerCtx?: AgentModelProviderContext,
 ): string | null {
-  const groups = modelGroups(options, providerCtx)
+  const groups = modelGroups(
+    options,
+    providerCtx ? { ...providerCtx, hiddenModels: undefined } : undefined,
+  )
   const listed = groups.flatMap((g) => g.models).find((m) => m.value === rowValue(options, model))
   const decoded = decodeProviderModelChoice(model)
   if (decoded) {

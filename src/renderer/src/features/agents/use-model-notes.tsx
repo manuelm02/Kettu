@@ -5,6 +5,8 @@ import { useCallback, useMemo, type ReactNode } from 'react'
 import type { AgentStatus } from '@shared/agent-host'
 import { updateOffer } from '@shared/agent-update-offer'
 import type { ModelProvider } from '@shared/providers'
+import type { AgentId } from '@shared/thread'
+import { HiddenModelsNote } from '@renderer/features/agents/hidden-models-note'
 import { ModelsNeedSession, ModelsNeedUpdate } from '@renderer/features/agents/model-refresh'
 import { MoreModelsFoot } from '@renderer/features/agents/provider-menu'
 import { useModelsNeedSession } from '@renderer/features/agents/use-models-need-session'
@@ -22,13 +24,17 @@ function versionWithModels(status: AgentStatus | undefined): string | null {
 
 export function useModelNotes({
   hostId,
+  agentId,
   status,
   providers,
+  hiddenCount = 0,
   changeOpen,
 }: {
   hostId: string | null
+  agentId?: AgentId | null
   status: AgentStatus | undefined
   providers: readonly ModelProvider[]
+  hiddenCount?: number
   changeOpen: (open: boolean) => void
 }): {
   /** Under More models; undefined with nothing to say. */
@@ -38,11 +44,13 @@ export function useModelNotes({
 } {
   const version = versionWithModels(status)
   const needSession = useModelsNeedSession(hostId, status)
+  const targetAgentId = agentId ?? status?.id ?? null
+  const showHidden = Boolean(targetAgentId && hiddenCount > 0)
   const newerNote = useCallback(
     (className?: string) =>
-      status ? (
+      status || showHidden ? (
         <>
-          {needSession && (
+          {status && needSession && (
             <ModelsNeedSession
               hostId={hostId}
               status={status}
@@ -50,7 +58,7 @@ export function useModelNotes({
               className={className}
             />
           )}
-          {version !== null && (
+          {status && version !== null && (
             <ModelsNeedUpdate
               hostId={hostId}
               status={status}
@@ -59,19 +67,28 @@ export function useModelNotes({
               className={className}
             />
           )}
+          {showHidden && targetAgentId && (
+            <HiddenModelsNote
+              hostId={hostId}
+              agentId={targetAgentId}
+              count={hiddenCount}
+              onLeave={() => changeOpen(false)}
+              className={className}
+            />
+          )}
         </>
       ) : null,
-    [hostId, status, needSession, version, changeOpen],
+    [hostId, status, needSession, version, showHidden, targetAgentId, hiddenCount, changeOpen],
   )
   const moreNote = useMemo(
     () =>
-      needSession || version !== null || providers.length > 0 ? (
+      needSession || version !== null || showHidden || providers.length > 0 ? (
         <>
           {newerNote()}
           {providers.length > 0 && <MoreModelsFoot hostId={hostId} providers={providers} />}
         </>
       ) : undefined,
-    [hostId, providers, needSession, version, newerNote],
+    [hostId, providers, needSession, version, showHidden, newerNote],
   )
   return { moreNote, newerNote }
 }

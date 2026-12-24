@@ -200,6 +200,12 @@
     "needSession": {
       "text": "打开一个 {{agent}} 会话后会出现新模型",
       "open": "打开会话"
+    },
+    "hiddenModels": {
+      "count_other": "已隐藏 {{count}} 个模型",
+      "manage": "管理模型",
+      "allHiddenTitle": "已隐藏全部模型",
+      "allHiddenDesc_other": "{{agent}} 的 {{count}} 个模型都已从菜单隐藏。"
     }
   },
   "heldOutside": {
