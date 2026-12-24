@@ -511,6 +511,16 @@
   --brand-gemini-3: #ac87eb;
   --brand-gemini-4: #ee4d5d;
   --brand-gemini-tile: #1e1e2e;
+  --brand-gemini-star-blue: #3186ff;
+  --brand-gemini-star-green: #08b962;
+  --brand-gemini-star-red: #f94543;
+  --brand-gemini-star-yellow: #fabc12;
+  --brand-minimax-model-1: #e2167e;
+  --brand-minimax-model-2: #fe603c;
+  --brand-zhipu-model: #3859ff;
+  --brand-muse-model-1: #0082fb;
+  --brand-muse-model-2: #0064e0;
+  --brand-muse-model-3: #0040dc;
   --brand-harn-1: #14b8a6;
   --brand-harn-2: #40bc8d;
   --brand-harn-3: #6bbd6f;
@@ -1444,6 +1454,7 @@
     --brand-subq-blue: #3b6cff;
     --brand-subq-gray: #9a9a9a;
     --brand-subq-green: #52a341;
+    --brand-zhipu-model: #5472ff;
 
     --kind-web: #6cc0d2;
     --kind-web-tint: color-mix(in srgb, var(--kind-web) 17%, var(--bg-app));
@@ -2186,6 +2197,7 @@
   --brand-subq-blue: #3b6cff;
   --brand-subq-gray: #9a9a9a;
   --brand-subq-green: #52a341;
+  --brand-zhipu-model: #5472ff;
 
   --kind-web: #6cc0d2;
   --kind-web-tint: color-mix(in srgb, var(--kind-web) 17%, var(--bg-app));

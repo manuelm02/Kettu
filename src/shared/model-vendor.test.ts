@@ -167,7 +167,7 @@ describe('resolveModelMark — OpenCode Zen confirmed free models', () => {
         },
         'opencode',
       ),
-    ).toEqual({ kind: 'harness', harness: 'antigravity' })
+    ).toEqual({ kind: 'vendor', vendor: 'gemini' })
 
     expect(
       resolveModelMark(
@@ -227,7 +227,7 @@ describe('resolveModelMark — stealth and unknown models fallback', () => {
 })
 
 describe('resolveModelMark — existing vendors and false-positive guards', () => {
-  it('preserves existing harness vendor mappings and own-harness preference for Google', () => {
+  it('uses each model vendor own mark instead of an agent CLI mark, matching Model providers', () => {
     expect(
       resolveModelMark(
         { value: 'opencode/deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash Free · Codex' },
@@ -236,8 +236,13 @@ describe('resolveModelMark — existing vendors and false-positive guards', () =
     ).toEqual({ kind: 'harness', harness: 'deepseek' })
 
     expect(resolveModelMark({ value: 'opencode/glm-5.3', name: 'GLM-5.3' }, 'opencode')).toEqual({
-      kind: 'harness',
-      harness: 'glm',
+      kind: 'vendor',
+      vendor: 'zhipu',
+    })
+
+    expect(resolveModelMark({ value: 'glm-5.3', name: 'GLM-5.3' }, 'glm')).toEqual({
+      kind: 'vendor',
+      vendor: 'zhipu',
     })
 
     expect(resolveModelMark({ value: 'opencode/kimi-k3', name: 'Kimi K3' }, 'opencode')).toEqual({
@@ -254,23 +259,58 @@ describe('resolveModelMark — existing vendors and false-positive guards', () =
         { value: 'opencode/muse-ember-1.1-free', name: 'Muse Ember 1.1 Free' },
         'opencode',
       ),
-    ).toEqual({ kind: 'harness', harness: 'muse' })
+    ).toEqual({ kind: 'vendor', vendor: 'muse' })
+
+    expect(
+      resolveModelMark({ value: 'opencode/minimax-m2.5', name: 'MiniMax M2.5' }, 'opencode'),
+    ).toEqual({ kind: 'vendor', vendor: 'minimax' })
+
+    expect(resolveModelMark({ value: 'gpt-5.4', name: 'GPT-5.4' }, 'codex')).toEqual({
+      kind: 'vendor',
+      vendor: 'openai',
+    })
+
+    expect(resolveModelMark({ value: 'opencode/o3-pro', name: 'o3 Pro' }, 'opencode')).toEqual({
+      kind: 'vendor',
+      vendor: 'openai',
+    })
 
     expect(resolveModelMark({ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }, 'gemini')).toEqual({
-      kind: 'harness',
-      harness: 'gemini',
+      kind: 'vendor',
+      vendor: 'gemini',
     })
 
     expect(
       resolveModelMark({ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }, 'antigravity'),
-    ).toEqual({ kind: 'harness', harness: 'antigravity' })
+    ).toEqual({ kind: 'vendor', vendor: 'gemini' })
 
     expect(
       resolveModelMark(
         { value: 'opencode/gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
         'opencode',
       ),
+    ).toEqual({ kind: 'vendor', vendor: 'gemini' })
+
+    expect(
+      resolveModelMark({ value: 'openrouter/gemma-3-27b', name: 'Gemma 3 27B' }, 'opencode'),
+    ).toEqual({ kind: 'vendor', vendor: 'gemini' })
+
+    // Sub-brands with dedicated artwork in brand-icons.ts fall through to neutral -> ProviderMark.
+    expect(
+      resolveModelMark({ value: 'google/nano-banana', name: 'Nano Banana' }, 'opencode'),
+    ).toEqual({ kind: 'neutral' })
+    expect(resolveModelMark({ value: 'openai/sora-2', name: 'Sora 2' }, 'opencode')).toEqual({
+      kind: 'neutral',
+    })
+
+    // Single-vendor agents keep their own harness mark for unrecognized or default entries.
+    expect(
+      resolveModelMark({ value: 'custom-preview', name: 'Custom Preview' }, 'antigravity'),
     ).toEqual({ kind: 'harness', harness: 'antigravity' })
+
+    expect(resolveModelMark({ value: 'custom-preview', name: 'Custom Preview' }, 'gemini')).toEqual(
+      { kind: 'harness', harness: 'gemini' },
+    )
   })
 
   it('does not misclassify hy-prefix lookalikes or unrelated words as Tencent or Xiaomi', () => {

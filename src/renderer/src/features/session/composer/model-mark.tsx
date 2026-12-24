@@ -108,8 +108,9 @@ export function ModelMark({
 
 /**
  * Unified mark for a model provided by a third-party Model API provider: matches the model's
- * upstream vendor to the exact same harness/vendor mark as official models (e.g. OpenAI / GPT
- * models use the Codex mark), falling back to the provider mark only for unrecognized custom models.
+ * upstream vendor to the same model/vendor mark as official models (e.g. OpenAI / GPT models use
+ * the OpenAI mark and Gemini models use the Gemini star), falling back to the provider mark only
+ * for unrecognized custom models.
  */
 export function ProviderModelMark({
   modelId,

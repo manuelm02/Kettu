@@ -4,8 +4,21 @@
 
 import { harnessOf, isMultiVendorAgent, type AgentId, type HarnessId } from './agents'
 
-/** Model vendors that have a brand mark without a dedicated coding-agent harness. */
-export type StandaloneModelVendorId = 'xiaomi' | 'nvidia' | 'tencent' | 'recursive' | 'subquadratic'
+/**
+ * Model vendors whose model mark differs from (or has no) coding-agent harness mark, matching the
+ * model family icons in Settings > Model providers.
+ */
+export type StandaloneModelVendorId =
+  | 'gemini'
+  | 'openai'
+  | 'minimax'
+  | 'zhipu'
+  | 'muse'
+  | 'xiaomi'
+  | 'nvidia'
+  | 'tencent'
+  | 'recursive'
+  | 'subquadratic'
 
 /** What `ModelMark` draws: a harness mark, a standalone vendor mark, or a neutral model icon. */
 export type ModelMarkResolution =
@@ -41,15 +54,15 @@ const VENDOR_TARGET = (vendor: StandaloneModelVendorId): VendorTarget => ({
 const TARGETS = {
   anthropic: HARNESS_TARGET(['claude-code']),
   deepseek: HARNESS_TARGET(['deepseek']),
-  google: HARNESS_TARGET(['antigravity', 'gemini']),
+  google: VENDOR_TARGET('gemini'),
   moonshot: HARNESS_TARGET(['kimi']),
-  zhipu: HARNESS_TARGET(['glm']),
+  zhipu: VENDOR_TARGET('zhipu'),
   xai: HARNESS_TARGET(['grok']),
-  minimax: HARNESS_TARGET(['minimax']),
+  minimax: VENDOR_TARGET('minimax'),
   qwen: HARNESS_TARGET(['qwen']),
   mistral: HARNESS_TARGET(['mistral-vibe']),
-  muse: HARNESS_TARGET(['muse']),
-  openai: HARNESS_TARGET(['codex']),
+  muse: VENDOR_TARGET('muse'),
+  openai: VENDOR_TARGET('openai'),
   xiaomi: VENDOR_TARGET('xiaomi'),
   nvidia: VENDOR_TARGET('nvidia'),
   tencent: VENDOR_TARGET('tencent'),
@@ -98,13 +111,16 @@ const VENDOR_PREFIXES: Readonly<Record<string, VendorTarget>> = {
 const VENDOR_PATTERNS: readonly [RegExp, VendorTarget][] = [
   [/claude|\bfable\b|\bopus\b|\bsonnet\b|\bhaiku\b/i, TARGETS.anthropic],
   [/deepseek/i, TARGETS.deepseek],
-  [/gemini|gemma/i, TARGETS.google],
+  [
+    /gemini|gemma|codegemma|learnlm|imagen|\bveo(?:-|$|\d)|\blyria\b|\bpalm\b|\bembedding-00\d\b/i,
+    TARGETS.google,
+  ],
   [/kimi|moonshot/i, TARGETS.moonshot],
-  [/\bglm|zhipu/i, TARGETS.zhipu],
+  [/\b(?:glm|chatglm|autoglm|charglm)|zhipu/i, TARGETS.zhipu],
   [/grok/i, TARGETS.xai],
-  [/minimax/i, TARGETS.minimax],
-  [/qwen/i, TARGETS.qwen],
-  [/mistral|devstral|codestral|magistral/i, TARGETS.mistral],
+  [/minimax|\babab\d/i, TARGETS.minimax],
+  [/qwen|\bqwq\b|\bqvq\b/i, TARGETS.qwen],
+  [/mistral|mixtral|devstral|codestral|magistral|pixtral|ministral/i, TARGETS.mistral],
   [/\bmuse\b/i, TARGETS.muse],
   [/\bxiaomi\b|\bmimo(?:\d|v\d|\b)/i, TARGETS.xiaomi],
   [/\bnvidia\b|nemotron/i, TARGETS.nvidia],
@@ -114,8 +130,14 @@ const VENDOR_PATTERNS: readonly [RegExp, VendorTarget][] = [
   ],
   [/\brecursive(?:si)?\b|\bflint(?:\d|\b)/i, TARGETS.recursive],
   [/\bsubquadratic\b|\bsubq\b/i, TARGETS.subquadratic],
-  [/gpt|openai|codex|\bo[1-9]\b|\bastra\b|\bsol\b|\bterra\b|\bluna\b/i, TARGETS.openai],
+  [/gpt|openai|chatgpt|codex|\bo[1-9]\b|\bastra\b|\bsol\b|\bterra\b|\bluna\b/i, TARGETS.openai],
 ]
+
+// Sub-brands with their own dedicated artwork in brand-icons.ts (`sora`, `dalle`, `nanobanana`,
+// `cogvideo`, `cogview`, `codegeex`, `hailuo`) so namespace prefixes like `google/nano-banana` or
+// `openai/sora-2` let `brandKeyForModelFamily` pick the sub-brand mark instead of the parent vendor.
+const DEDICATED_SUBFAMILY_RE =
+  /^(?:nano-?banana|sora(?:-|$|\d)|dall-?e|cogvideo|cogview|codegeex|hailuo)/i
 
 function realizeTarget(
   target: VendorTarget,
@@ -174,6 +196,13 @@ export function matchModelVendor(
   input: ModelMarkInput,
   own: HarnessId,
 ): Exclude<ModelMarkResolution, { kind: 'neutral' }> | null {
+  const leaf =
+    bareModelId(input.canonicalId) ||
+    bareModelId(input.modelId) ||
+    bareModelId(input.value) ||
+    baseModelName(input.name)
+  if (leaf && DEDICATED_SUBFAMILY_RE.test(leaf)) return null
+
   const target =
     matchNamespacePrefix(input.canonicalId) ??
     matchPattern(input.canonicalId) ??
