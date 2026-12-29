@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { FakeRelays } from '@shared/remote/fake-relay'
+import { generateKeyPair } from '@shared/remote/noise'
 import type { Paired } from '@shared/remote/pair'
 import { encodePairing, PAIRING_VERSION, type PairingPayload } from '@shared/remote/pairing'
 import { importRelayKey, newRelaySeed, relayHostId, type HostRelay } from '@shared/remote/relay'
@@ -23,12 +24,20 @@ const page = vi.hoisted(() => ({
   launched: null as unknown,
   pool: null as unknown,
   pair: null as unknown,
+  generateError: null as Error | null,
+  saveError: null as Error | null,
+  discoverPair: null as unknown,
 }))
 
 vi.mock('../storage', () => ({
   HOSTED_STORE: 'hosted',
+  generateDeviceKey: async () => {
+    if (page.generateError) throw page.generateError
+    return generateKeyPair()
+  },
   loadDevice: async () => page.device,
   saveDevice: async (device: unknown) => {
+    if (page.saveError) throw page.saveError
     page.device = device
   },
   keepStorage: async () => true,
@@ -38,6 +47,16 @@ vi.mock('../storage', () => ({
       put: (value: unknown, key: string) => void page.records.set(key, value),
     }),
 }))
+vi.mock('../hosted/discovery', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../hosted/discovery')>()
+  return {
+    ...original,
+    pairDiscoveredHost: (...args: unknown[]) =>
+      page.discoverPair
+        ? (page.discoverPair as (...all: unknown[]) => unknown)(...args)
+        : original.pairDiscoveredHost(...(args as Parameters<typeof original.pairDiscoveredHost>)),
+  }
+})
 vi.mock('../launch', () => ({
   launchApp: async (options: unknown) => {
     page.launched = options
@@ -329,6 +348,9 @@ describe('self-hosted relay page start', () => {
     page.device = null
     page.records.clear()
     page.pair = null
+    page.generateError = null
+    page.saveError = null
+    page.discoverPair = null
   })
 
   const first = computer(0, 'First')
@@ -422,6 +444,61 @@ describe('self-hosted relay page start', () => {
     expect(await pairing()!.onPair(codeFor(second), () => {}, leaving.signal)).toBe(false)
     expect(close).toHaveBeenCalledOnce()
     expect(kept()).toEqual(before)
+    expect(app()).toBeNull()
+  })
+
+  it('closes the connection and reports unreachable when discovery key generation or save fails', async () => {
+    const discovered = {
+      relayId: IDS[0],
+      hostKey: first.hostKey,
+      key: 'k',
+      name: 'First',
+      platform: 'darwin' as const,
+      relays: [ORIGIN],
+    }
+    interface DiscoveryShown {
+      ownRelay?: {
+        discovery: {
+          pair(
+            host: typeof discovered,
+            progress: (state: unknown) => void,
+          ): { done: Promise<boolean> }
+        }
+      }
+    }
+    await open('/pair', ['hosts'])
+    const genProgress: unknown[] = []
+    page.generateError = new Error('wrap failed')
+    const genSession = (page.rendered as DiscoveryShown).ownRelay!.discovery.pair(discovered, (s) =>
+      genProgress.push(s),
+    )
+    expect(await genSession.done).toBe(false)
+    expect(genProgress).toContainEqual({ state: 'failed', reason: 'unreachable' })
+
+    page.generateError = null
+    const close = vi.fn()
+    page.discoverPair = () => ({
+      confirm: () => {},
+      cancel: () => {},
+      done: Promise.resolve({
+        opened: { channel: { close } },
+        welcome: {
+          host: { name: first.name },
+          device: { name: first.deviceName },
+          relay: first.relay,
+        },
+        later: [],
+      }),
+    })
+    page.saveError = new Error('idb failed')
+    const saveProgress: unknown[] = []
+    const saveSession = (page.rendered as DiscoveryShown).ownRelay!.discovery.pair(
+      discovered,
+      (s) => saveProgress.push(s),
+    )
+    expect(await saveSession.done).toBe(false)
+    expect(close).toHaveBeenCalledOnce()
+    expect(saveProgress).toContainEqual({ state: 'failed', reason: 'unreachable' })
     expect(app()).toBeNull()
   })
 })

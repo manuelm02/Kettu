@@ -104,8 +104,14 @@ export const webCryptoPrimitives: Primitives = {
     const pkcs8 = new Uint8Array(PKCS8_PREFIX.length + privateKey.length)
     pkcs8.set(PKCS8_PREFIX)
     pkcs8.set(privateKey, PKCS8_PREFIX.length)
-    const key = await crypto.subtle.importKey('pkcs8', pkcs8, 'X25519', extractable, ['deriveBits'])
-    return { privateKey: key, publicKey: await deriveBits(key, BASE_POINT) }
+    try {
+      const key = await crypto.subtle.importKey('pkcs8', pkcs8, 'X25519', extractable, [
+        'deriveBits',
+      ])
+      return { privateKey: key, publicKey: await deriveBits(key, BASE_POINT) }
+    } finally {
+      pkcs8.fill(0)
+    }
   },
   isPrivateKey: (key) => key instanceof CryptoKey,
   dh: deriveBits,

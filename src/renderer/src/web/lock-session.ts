@@ -6,6 +6,7 @@
 import {
   decodeKeyBase64Url,
   encodeKeyBase64Url,
+  equalBytes,
   isLockedEnvelope,
   openJsonValue,
   sealJsonValue,
@@ -13,9 +14,18 @@ import {
   type LockedEnvelope,
 } from './lock-crypto'
 
+export const WEB_LOCK_HEADER_KEY = 'webLock'
 export const SESSION_DEK_KEY = 'kettu.webLock.sessionKey'
 
+export interface LockSessionSnapshot {
+  readonly state: 'disabled' | 'unlocked' | 'locked'
+  readonly key: Uint8Array | null
+  readonly generation: number
+}
+
 let activeKey: Uint8Array | null = null
+let sessionState: 'disabled' | 'unlocked' | 'locked' = 'disabled'
+let vaultGeneration = 0
 
 function defaultSessionStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null {
   try {
@@ -33,7 +43,21 @@ export function setActiveLockKey(
   key: Uint8Array | null,
   session: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null = defaultSessionStorage(),
 ): void {
-  activeKey = key ? key.slice() : null
+  if (key !== null) {
+    if (sessionState === 'disabled' || (activeKey !== null && !equalBytes(activeKey, key))) {
+      vaultGeneration++
+    }
+    activeKey?.fill(0)
+    activeKey = key.slice()
+    sessionState = 'unlocked'
+  } else {
+    if (sessionState !== 'disabled') {
+      vaultGeneration++
+    }
+    activeKey?.fill(0)
+    activeKey = null
+    sessionState = 'disabled'
+  }
   try {
     if (!session) return
     if (activeKey) {
@@ -44,6 +68,32 @@ export function setActiveLockKey(
   } catch {
     // Private browsing or blocked storage keeps the key in memory alone.
   }
+}
+
+/** Drops the in-memory DEK while keeping the vault locked (vaultGeneration unchanged). */
+export function lockActiveSession(
+  session: Pick<Storage, 'removeItem'> | null = defaultSessionStorage(),
+): void {
+  activeKey?.fill(0)
+  activeKey = null
+  sessionState = 'locked'
+  try {
+    session?.removeItem(SESSION_DEK_KEY)
+  } catch {
+    // Ignore restricted storage errors.
+  }
+}
+
+export function captureLockSession(): LockSessionSnapshot {
+  return {
+    state: sessionState,
+    key: activeKey ? activeKey.slice() : null,
+    generation: vaultGeneration,
+  }
+}
+
+export function getLockVaultGeneration(): number {
+  return vaultGeneration
 }
 
 export function readSessionLockKey(
@@ -58,15 +108,23 @@ export function readSessionLockKey(
 }
 
 /**
- * Encrypts `value` into a `LockedEnvelope` when the browser lock is currently active and unlocked;
- * otherwise returns `value` untouched.
+ * Encrypts `value` into a `LockedEnvelope` when unlocked, returns `value` untouched when disabled,
+ * and throws when locked so protected records are never written as plaintext while locked.
  */
 export async function sealIfLocked<T>(
   value: T,
   backend?: LockCryptoBackend,
 ): Promise<T | LockedEnvelope> {
+  if (sessionState === 'locked') {
+    throw new Error('Browser lock is locked; unlock before saving protected records.')
+  }
   if (!activeKey) return value
-  return sealJsonValue(activeKey, value, backend)
+  const key = activeKey.slice()
+  try {
+    return await sealJsonValue(key, value, backend)
+  } finally {
+    key.fill(0)
+  }
 }
 
 /**

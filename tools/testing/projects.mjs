@@ -207,6 +207,7 @@ export const ISOLATED_UNIT_TESTS = [
   'src/renderer/src/web/relay/start.test.ts',
   'src/renderer/src/web/sandbox-html.test.ts',
   'src/renderer/src/web/sandbox-shim.test.ts',
+  'src/renderer/src/web/storage.test.ts',
   'src/shared/artifact-runtime/runtime.test.ts',
   'src/shared/log/debug-inspector.test.ts',
   'src/shared/log/process-log.test.ts',

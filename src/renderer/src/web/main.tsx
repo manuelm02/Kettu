@@ -11,7 +11,6 @@ import './web.css'
 import type { KettuApi } from '@shared/ipc'
 import { matchLocale } from '@shared/locale'
 import { isLocalHost } from '@shared/remote/address'
-import { generateKeyPair } from '@shared/remote/noise'
 import type { PairingPayload } from '@shared/remote/pairing'
 import { loadPlatformPrimitives } from '@shared/remote/primitives'
 import { devicePlatform, pageAddress } from './browser-env'
@@ -27,7 +26,7 @@ import { hasPluginShell } from './plugin-shell'
 import { WebLockManager, startIdleAutoLock } from './lock'
 import { hasWebAppMounted, registerWebTeardown, runWebTeardown } from './lock-lifecycle'
 import { WebSettings } from './settings'
-import { keepStorage, loadDevice, saveDevice, type WebDevice } from './storage'
+import { generateDeviceKey, keepStorage, loadDevice, saveDevice, type WebDevice } from './storage'
 
 /** Why the page went back to pairing, for the page it reloads into. */
 const NOTICE_KEY = 'kettu.notice'
@@ -94,7 +93,7 @@ async function showPairing(device: WebDevice | null, notice: PairingNotice): Pro
     signal?: AbortSignal,
   ): Promise<boolean> => {
     if (signal?.aborted) return false
-    const key = device?.key ?? (await generateKeyPair())
+    const key = device?.key ?? (await generateDeviceKey())
     if (signal?.aborted) return false
     const paired = await pair(
       {

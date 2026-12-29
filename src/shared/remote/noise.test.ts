@@ -434,6 +434,33 @@ describe('WebCrypto and noble', () => {
     await expect(generateKeyPair(true)).rejects.toThrow('extractable')
     await expect(importKeyPair(new Uint8Array(32).fill(7), true)).rejects.toThrow('extractable')
   })
+
+  it('zeroes the temporary PKCS#8 buffer on both success and failure', async () => {
+    const captured: Uint8Array[] = []
+    const originalImportKey = crypto.subtle.importKey
+    const spy = vi.spyOn(crypto.subtle, 'importKey').mockImplementation((...args) => {
+      if (args[0] === 'pkcs8' && args[1] instanceof Uint8Array) {
+        captured.push(args[1])
+      }
+      return Reflect.apply(originalImportKey, crypto.subtle, args)
+    })
+
+    const raw = new Uint8Array(32).fill(7)
+    await webCryptoPrimitives.importKeyPair(raw, false)
+    expect(captured).toHaveLength(1)
+    expect(captured[0]!.every((byte) => byte === 0)).toBe(true)
+
+    spy.mockImplementationOnce((...args) => {
+      if (args[0] === 'pkcs8' && args[1] instanceof Uint8Array) {
+        captured.push(args[1])
+        return Promise.reject(new Error('import failed'))
+      }
+      return Reflect.apply(originalImportKey, crypto.subtle, args)
+    })
+    await expect(webCryptoPrimitives.importKeyPair(raw, false)).rejects.toThrow('import failed')
+    expect(captured).toHaveLength(2)
+    expect(captured[1]!.every((byte) => byte === 0)).toBe(true)
+  })
 })
 
 describe('loadPlatformPrimitives', () => {

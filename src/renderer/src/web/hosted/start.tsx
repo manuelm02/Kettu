@@ -4,7 +4,7 @@
 
 import type { AccountStatus, SignedOutReason } from '@shared/account'
 import type { KettuApi } from '@shared/ipc'
-import { generateKeyPair, type KeyPair } from '@shared/remote/noise'
+import type { KeyPair } from '@shared/remote/noise'
 import { BROWSER_PAIRING_PATH, type PairingPayload } from '@shared/remote/pairing'
 import type { RelayProblem } from '@shared/remote/hosts'
 import { isOwnRelay, trustedRelay, type HostRelay } from '@shared/remote/relay'
@@ -18,7 +18,7 @@ import { readPairingLink } from '../pairing-controller'
 import { browserPeers } from '../peers'
 import type { DiscoveryPairController, PairingNotice } from '../pairing-page'
 import type { WebSettings } from '../settings'
-import { keepStorage, loadDevice, saveDevice, type WebDevice } from '../storage'
+import { generateDeviceKey, keepStorage, loadDevice, saveDevice, type WebDevice } from '../storage'
 import { registerWebTeardown } from '../lock-lifecycle'
 import { HostedAccount } from './account'
 import { accountUrl, regionListKeys, relayUrl } from './config'
@@ -234,7 +234,7 @@ async function showPairing(
   let generatedKey: KeyPair | null = null
   const deviceKey = async (): Promise<KeyPair> => {
     if (device?.key) return device.key
-    generatedKey ??= await generateKeyPair()
+    generatedKey ??= await generateDeviceKey()
     return generatedKey
   }
   const finishPairing = async (
@@ -250,11 +250,18 @@ async function showPairing(
       deviceName: paired.welcome.device.name,
       ...(paired.welcome.account !== undefined ? { account: paired.welcome.account } : {}),
     }
-    // Another tab may have paired a computer since this page read the list.
-    const next = withHost(await loadHosts(accountId).catch(() => hosts), added)
-    const kept: WebDevice = { key, host: null }
-    await saveDevice(kept)
-    await saveHosts(accountId, next)
+    let kept: WebDevice
+    let next: AccountHosts
+    try {
+      // Another tab may have paired a computer since this page read the list.
+      next = withHost(await loadHosts(accountId).catch(() => hosts), added)
+      kept = { key, host: null }
+      await saveDevice(kept)
+      await saveHosts(accountId, next)
+    } catch (error) {
+      paired.opened.channel.close()
+      throw error
+    }
     void keepStorage()
     // The code is spent; the address alone opens the app from now on.
     history.replaceState(null, '', '/')
@@ -334,41 +341,46 @@ async function showPairing(
     const hostRelay: HostRelay = { id: target.relayId, urls: target.relays }
     const relays = relaysOf(account)
     const done = (async (): Promise<boolean> => {
-      progress({ state: 'connecting' })
-      const key = await deviceKey()
-      if (cancelled) return false
-      active = pairDiscoveredHost(
-        {
-          host: target,
-          dial: (signal) =>
-            relayDial(
-              hostRelay,
-              () => relays.token(),
-              () => {},
-              prioritizeRelays(relays, target.relays),
-              signal,
-            )(),
-          key,
-          client: base.client,
-          device: { name, model: base.browser.browser },
-          account: accountId,
-          features: HOSTED_FEATURES,
-          dialFailure: (error) => {
-            if (error instanceof RelayMiss) {
-              if (error.problem === 'wrong_account') void account.check()
-              return DISCOVERY_FAILURES[error.problem]
-            }
-            return null
+      try {
+        progress({ state: 'connecting' })
+        const key = await deviceKey()
+        if (cancelled) return false
+        active = pairDiscoveredHost(
+          {
+            host: target,
+            dial: (signal) =>
+              relayDial(
+                hostRelay,
+                () => relays.token(),
+                () => {},
+                prioritizeRelays(relays, target.relays),
+                signal,
+              )(),
+            key,
+            client: base.client,
+            device: { name, model: base.browser.browser },
+            account: accountId,
+            features: HOSTED_FEATURES,
+            dialFailure: (error) => {
+              if (error instanceof RelayMiss) {
+                if (error.problem === 'wrong_account') void account.check()
+                return DISCOVERY_FAILURES[error.problem]
+              }
+              return null
+            },
           },
-        },
-        progress,
-      )
-      const paired = await active.done
-      if (!paired || cancelled) {
-        paired?.opened.channel.close()
+          progress,
+        )
+        const paired = await active.done
+        if (!paired || cancelled) {
+          paired?.opened.channel.close()
+          return false
+        }
+        return await finishPairing(key, target.hostKey, hostRelay, paired)
+      } catch {
+        if (!cancelled) progress({ state: 'failed', reason: 'unreachable' })
         return false
       }
-      return finishPairing(key, target.hostKey, hostRelay, paired)
     })()
     return {
       confirm: () => active?.confirm(),

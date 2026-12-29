@@ -2,7 +2,6 @@
 // page's own origin, which it reaches with no token, and every host paired through it is shown
 // together. The hosts are kept for this relay's origin alone.
 
-import { generateKeyPair } from '@shared/remote/noise'
 import { BROWSER_PAIRING_PATH, type PairingPayload } from '@shared/remote/pairing'
 import { relayOrigin, type HostRelay } from '@shared/remote/relay'
 import { dialRelay } from '@shared/remote/relay-device'
@@ -18,7 +17,7 @@ import { deviceName, type BrowserDevice } from '../device-name'
 import { readPairingLink } from '../pairing-controller'
 import type { DiscoveryPairController, OwnRelayPairing, PairingNotice } from '../pairing-page'
 import type { WebSettings } from '../settings'
-import { keepStorage, loadDevice, saveDevice, type WebDevice } from '../storage'
+import { generateDeviceKey, keepStorage, loadDevice, saveDevice, type WebDevice } from '../storage'
 import { registerWebTeardown } from '../lock-lifecycle'
 import {
   pairDiscoveredHost,
@@ -182,11 +181,18 @@ async function showPairing(
       name: paired.welcome.host.name,
       deviceName: paired.welcome.device.name,
     }
-    // Another tab may have paired a computer since this page read the list.
-    const next = withHost(await loadHosts(recordKey()).catch(() => hosts), added)
-    const kept: WebDevice = { key, host: null }
-    await saveDevice(kept)
-    await saveHosts(recordKey(), next)
+    let kept: WebDevice
+    let next: AccountHosts
+    try {
+      // Another tab may have paired a computer since this page read the list.
+      next = withHost(await loadHosts(recordKey()).catch(() => hosts), added)
+      kept = { key, host: null }
+      await saveDevice(kept)
+      await saveHosts(recordKey(), next)
+    } catch (error) {
+      paired.opened.channel.close()
+      throw error
+    }
     void keepStorage()
     // The code is spent; the address alone opens the app from now on.
     history.replaceState(null, '', '/')
@@ -205,7 +211,7 @@ async function showPairing(
       progress({ state: 'failed', reason: 'other_relay' })
       return false
     }
-    const key = device?.key ?? (await generateKeyPair())
+    const key = device?.key ?? (await generateDeviceKey())
     if (signal?.aborted) return false
     const paired = await pair(
       {
@@ -257,31 +263,36 @@ async function showPairing(
             let cancelled = false
             let activeSession: ReturnType<typeof pairDiscoveredHost> | null = null
             const done = (async (): Promise<boolean> => {
-              const key = device?.key ?? (await generateKeyPair())
-              if (cancelled) return false
-              const targetRelay: HostRelay = {
-                id: host.relayId,
-                urls: [pageOrigin()],
-                own: { url: pageOrigin() },
-              }
-              const session = pairDiscoveredHost(
-                {
-                  host,
-                  dial: (signal) => dialHere(targetRelay, { signal })(),
-                  key,
-                  client: base.client,
-                  device: { name, model: base.browser.browser },
-                },
-                progress,
-              )
-              activeSession = session
-              const paired = await session.done
-              if (!paired || cancelled) {
-                paired?.opened.channel.close()
+              try {
+                const key = device?.key ?? (await generateDeviceKey())
+                if (cancelled) return false
+                const targetRelay: HostRelay = {
+                  id: host.relayId,
+                  urls: [pageOrigin()],
+                  own: { url: pageOrigin() },
+                }
+                const session = pairDiscoveredHost(
+                  {
+                    host,
+                    dial: (signal) => dialHere(targetRelay, { signal })(),
+                    key,
+                    client: base.client,
+                    device: { name, model: base.browser.browser },
+                  },
+                  progress,
+                )
+                activeSession = session
+                const paired = await session.done
+                if (!paired || cancelled) {
+                  paired?.opened.channel.close()
+                  return false
+                }
+                await openPaired(key, host.hostKey, targetRelay, paired)
+                return true
+              } catch {
+                if (!cancelled) progress({ state: 'failed', reason: 'unreachable' })
                 return false
               }
-              await openPaired(key, host.hostKey, targetRelay, paired)
-              return true
             })()
             return {
               confirm: () => activeSession?.confirm(),

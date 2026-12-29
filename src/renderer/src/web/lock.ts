@@ -20,13 +20,21 @@ import {
   PBKDF2_ITERATIONS,
   SALT_BYTES,
   defaultCryptoBackend,
+  equalBytes,
   isLockedEnvelope,
   openJsonValue,
   randomBytes,
   sealJsonValue,
   type LockCryptoBackend,
 } from './lock-crypto'
-import { getActiveLockKey, readSessionLockKey, setActiveLockKey } from './lock-session'
+import {
+  WEB_LOCK_HEADER_KEY,
+  getActiveLockKey,
+  lockActiveSession,
+  readSessionLockKey,
+  setActiveLockKey,
+} from './lock-session'
+export { WEB_LOCK_HEADER_KEY }
 import {
   HOSTED_STORE,
   applyProtectedSnapshot,
@@ -39,7 +47,6 @@ import {
 import { unsubscribePush } from './push'
 import { clearPushStore } from './push-store'
 
-export const WEB_LOCK_HEADER_KEY = 'webLock'
 export const WEB_LOCK_META_KEY = 'webLockMeta'
 export const WEB_LOCK_CHANNEL = 'kettu.webLock'
 export const WEB_LOCK_SIGNAL_KEY = 'kettu.webLock.signal'
@@ -171,13 +178,6 @@ export function validateLockPassword(password: string): void {
   }
 }
 
-function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false
-  let diff = 0
-  for (let i = 0; i < a.length; i++) diff |= a[i]! ^ b[i]!
-  return diff === 0
-}
-
 function makeTabId(): string {
   const bytes = randomBytes(8)
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
@@ -294,7 +294,7 @@ export class WebLockManager {
       this.env.onSignal?.((signal) => {
         if (signal.from === this.tabId) return
         if (signal.type === 'lock') {
-          setActiveLockKey(null, this.env.session)
+          lockActiveSession(this.env.session)
           if (signal.state) this.publishState(signal.state)
           for (const listener of this.lockListeners) listener()
         } else if (signal.type === 'changed' && signal.state) {
@@ -388,7 +388,7 @@ export class WebLockManager {
       setActiveLockKey(candidate, this.env.session)
       return 'unlocked'
     }
-    setActiveLockKey(null, this.env.session)
+    lockActiveSession(this.env.session)
     return 'locked'
   }
 
@@ -604,7 +604,7 @@ export class WebLockManager {
 
   /** Immediately wipes the session key and notifies this tab and all other same-origin tabs. */
   lockNow(): void {
-    setActiveLockKey(null, this.env.session)
+    lockActiveSession(this.env.session)
     this.broadcast('lock', this.lastState)
     for (const listener of this.lockListeners) listener()
   }

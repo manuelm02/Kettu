@@ -137,4 +137,50 @@ describe('web pairing copy keys and short-code cloud isolation', () => {
 
     controller.dispose()
   })
+
+  it('transitions rejected discovery pairing to failed and recovers on retry', async () => {
+    const host = {
+      relayId: 'relay-1',
+      hostKey: new Uint8Array(32).fill(7),
+      key: 'key',
+      name: 'Studio',
+      platform: 'darwin' as const,
+      relays: ['https://relay.example.com'],
+    }
+    let attempt = 0
+    const onRefreshHosts = vi.fn()
+    const controller = new PairingController({
+      initial: null,
+      onPair: async () => false,
+      pairDiscovery: () => {
+        attempt += 1
+        return {
+          confirm: () => {},
+          cancel: () => {},
+          done: attempt === 1 ? Promise.reject(new Error('save failed')) : Promise.resolve(true),
+        }
+      },
+      onRefreshHosts,
+      onChange: () => {},
+      location: null,
+      target: null,
+    })
+
+    controller.start()
+    controller.startDiscovery(host)
+    await vi.waitFor(() => {
+      expect(controller.snapshot.discoveryPairing?.progress).toEqual({
+        state: 'failed',
+        reason: 'unreachable',
+      })
+    })
+    expect(onRefreshHosts).toHaveBeenCalledTimes(1)
+
+    controller.retryDiscovery()
+    await vi.waitFor(() => {
+      expect(controller.snapshot.discoveryPairing?.added).toBe(true)
+    })
+
+    controller.dispose()
+  })
 })

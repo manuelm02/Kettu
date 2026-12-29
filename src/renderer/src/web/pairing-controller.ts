@@ -267,14 +267,27 @@ export class PairingController {
       this.update({ discoveryPairing: { ...current, progress: next } })
     })
     this.discoverySession = session
-    void session.done.then((ok) => {
+    const settle = (ok: boolean): void => {
       if (this.disposed || run !== this.run) return
       this.discoverySession = null
-      if (!ok) return
       const current = this.state.discoveryPairing
       if (!current) return
-      this.update({ discoveryPairing: { ...current, added: true } })
-    })
+      if (ok) {
+        this.update({ discoveryPairing: { ...current, added: true } })
+        return
+      }
+      if (current.progress.state !== 'failed') {
+        this.update({
+          discoveryPairing: {
+            ...current,
+            added: false,
+            progress: { state: 'failed', reason: 'unreachable' },
+          },
+        })
+        this.options.onRefreshHosts?.()
+      }
+    }
+    void session.done.then(settle, () => settle(false))
   }
 
   confirmDiscovery(): void {
