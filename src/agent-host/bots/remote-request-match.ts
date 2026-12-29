@@ -1,6 +1,10 @@
 // The work session another computer says it already has for a request.
 
-import type { BotRemoteRequestSessionMatch, BotWorkSessionState } from '@shared/bots'
+import {
+  isBotWorkVisibility,
+  type BotRemoteRequestSessionMatch,
+  type BotWorkSessionState,
+} from '@shared/bots'
 
 export function parseRemoteRequestMatch(
   raw: unknown,
@@ -25,6 +29,7 @@ export function parseRemoteRequestMatch(
     ...(rawState?.archivedAt !== undefined ? { archivedAt: rawState.archivedAt } : {}),
     ...(rawState?.pinnedAt !== undefined ? { pinnedAt: rawState.pinnedAt } : {}),
     ...(rawState?.interrupted !== undefined ? { interrupted: rawState.interrupted } : {}),
+    ...(isBotWorkVisibility(rawState?.visibility) ? { visibility: rawState.visibility } : {}),
   }
   return {
     sessionId: record.sessionId,

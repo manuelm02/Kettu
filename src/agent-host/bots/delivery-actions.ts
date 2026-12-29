@@ -1,12 +1,14 @@
 import { shouldAutoArchiveFinishedBotWork } from '@shared/session-auto-archive'
 import {
   BOT_TERMINAL_STATUSES,
+  botDefaultWorkVisibility,
   isBotRequestWaitingLimit,
   type Bot,
   type BotRemoteAnswer,
   type BotRemoteCall,
   type BotRequest,
   type BotView,
+  type BotWorkVisibility,
 } from '@shared/bots'
 import {
   botDeliveryCanAct,
@@ -593,7 +595,11 @@ export class DeliveryActions {
     if (request.targetHostId === null) {
       const state = this.host.deps.sessions.worktreeState?.(request.sessionId)
       if (state === 'none') return false
-      if (state === 'removed' && this.host.deps.settings().autoArchiveFinishedBotWork !== true) {
+      if (
+        state === 'removed' &&
+        (this.host.deps.settings().autoArchiveFinishedBotWork !== true ||
+          this.effectiveWorkVisibility(request) === 'project')
+      ) {
         return false
       }
     }
@@ -772,6 +778,19 @@ export class DeliveryActions {
     return false
   }
 
+  private effectiveWorkVisibility(request: BotRequest): BotWorkVisibility {
+    if (request.workspace) return 'bot_private'
+    const bot = this.host.bots.get(request.botId)
+    const live =
+      request.targetHostId === null && request.sessionId !== null
+        ? this.host.deps.sessions.botRefOf?.(request.sessionId)
+        : null
+    if (live?.role === 'work' && live.botId === request.botId && live.visibility !== undefined) {
+      return live.visibility
+    }
+    return request.visibility ?? botDefaultWorkVisibility(bot)
+  }
+
   canAutoArchiveFinishedWork(request: BotRequest): boolean {
     if (this.host.disposed() || this.host.requests.get(request.id) !== request) return false
     if (this.host.goesOn(request)) return false
@@ -792,6 +811,7 @@ export class DeliveryActions {
         this.host.isStoppingSession(request.targetHostId, request.sessionId))
     return shouldAutoArchiveFinishedBotWork({
       enabled: this.host.deps.settings().autoArchiveFinishedBotWork === true,
+      visibility: this.effectiveWorkVisibility(request),
       status: request.status,
       sourceKind: request.source.kind,
       archivedAt: request.archivedAt,

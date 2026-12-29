@@ -166,6 +166,7 @@ async function createAutoArchiveHarness(options?: {
     sessions: () => ({
       has: (id) => holder.sessions!.has(id),
       inboxSessionMeta: (id) => holder.sessions!.inboxSessionMeta(id),
+      beginAutoArchiveBotWork: (id) => holder.sessions!.beginAutoArchiveBotWork(id),
       buildAutoArchiveFinished: (id, fallbackMs) =>
         holder.sessions!.buildAutoArchiveFinished(id, fallbackMs),
       noteTurnPostedFailedInbox: (id) => holder.sessions!.noteTurnPostedFailedInbox(id),
@@ -909,5 +910,63 @@ describe('auto-archive summary and reply-to-restore lifecycle', () => {
     failSpy.mockRestore()
     expect(doArchive2).not.toHaveBeenCalled()
     expect(fx.sessions.summary(created2.id).archivedAt).toBeNull()
+  })
+
+  it('refuses archiveWithBotWorkSummary on project-visible bot_work and blocks concurrent setBotWorkVisibility while archiving (#13808)', async () => {
+    const fx = await createAutoArchiveHarness()
+    const projectWork = await fx.sessions.create(
+      {
+        agentId: 'claude-code',
+        projectPath: fx.repoDir,
+        title: 'Collaborative task',
+        bot: { botId: 'bot-ju', botName: 'Dev', role: 'work', visibility: 'project' },
+      },
+      'win-1',
+    )
+    const projectPayload = { title: 'Done', context: 'Finished work.' }
+    const doProjectArchive = vi.fn(async () => {})
+    await expect(
+      fx.inboxController.archiveWithBotWorkSummary(
+        projectWork.id,
+        projectPayload,
+        doProjectArchive,
+      ),
+    ).rejects.toMatchObject({ code: 'conflict' })
+    expect(doProjectArchive).not.toHaveBeenCalled()
+    expect(fx.inboxStore.list()).toHaveLength(0)
+    expect(fx.sessions.summary(projectWork.id).archivedAt).toBeNull()
+
+    const privateWork = await fx.sessions.create(
+      {
+        agentId: 'claude-code',
+        projectPath: fx.repoDir,
+        title: 'Private task',
+        bot: { botId: 'bot-ju', botName: 'Dev', role: 'work', visibility: 'bot_private' },
+      },
+      'win-1',
+    )
+    const enteredWrite = Promise.withResolvers<void>()
+    const releaseWrite = Promise.withResolvers<void>()
+    const origUpsert = fx.inboxStore.upsertAutoArchiveSummary.bind(fx.inboxStore)
+    const spy = vi
+      .spyOn(fx.inboxStore, 'upsertAutoArchiveSummary')
+      .mockImplementationOnce(async (input, opts) => {
+        enteredWrite.resolve()
+        await releaseWrite.promise
+        return origUpsert(input, opts)
+      })
+    const archiving = fx.inboxController.archiveWithBotWorkSummary(
+      privateWork.id,
+      projectPayload,
+      (inboxItemId) => fx.sessions.archive(privateWork.id, true, { autoArchive: { inboxItemId } }),
+    )
+    await enteredWrite.promise
+    expect(() => fx.sessions.setBotWorkVisibility(privateWork.id, 'project')).toThrowError(
+      /currently being archived or removed/,
+    )
+    releaseWrite.resolve()
+    await archiving
+    spy.mockRestore()
+    expect(fx.sessions.summary(privateWork.id).archivedAt).not.toBeNull()
   })
 })

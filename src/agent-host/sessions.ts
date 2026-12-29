@@ -8551,6 +8551,11 @@ export class SessionManager {
     return (botId ? this.deps.botDefaultWorkVisibility?.(botId) : undefined) ?? 'bot_private'
   }
 
+  beginAutoArchiveBotWork(sessionId: string): (() => void) | null {
+    if (this.isBotWork(sessionId) && !this.isBotWorkReadOnly(sessionId)) return null
+    return this.enterTeardown(sessionId)
+  }
+
   /** Whether a local `bot_work` session is read-only to the user (`bot_private`); `project` visibility allows collaboration. */
   isBotWorkReadOnly(sessionId: string): boolean {
     const record = this.records.get(sessionId) ?? this.live.get(sessionId)?.record
@@ -8564,6 +8569,9 @@ export class SessionManager {
    */
   setBotWorkVisibility(sessionId: string, visibility: BotWorkVisibility): void {
     this.assertRegistered(sessionId)
+    if (this.isTeardownPending(sessionId)) {
+      throw new HostError('conflict', 'Session is currently being archived or removed.')
+    }
     const record = this.recordOf(sessionId)
     if (record.origin !== 'bot_work' || !record.bot) {
       throw new HostError('restricted', 'Only Bot work sessions support changing visibility.')

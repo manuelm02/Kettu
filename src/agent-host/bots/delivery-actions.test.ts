@@ -187,6 +187,10 @@ async function startHost(
     }) as unknown as SessionEvents,
     settings: () => ({ startModes: {} }) as never,
     botWorkHasActiveRequest: (sessionId) => bots.hasActiveRequestForWorkSession(sessionId),
+    botDefaultWorkVisibility: (botId) => bots.defaultWorkVisibility(botId),
+    onBotWorkVisibilityChanged: (sessionId, visibility) => {
+      bots.onWorkVisibilityChanged(sessionId, visibility)
+    },
   } as ConstructorParameters<typeof SessionManager>[0])
 
   const reports: string[] = []
@@ -334,6 +338,10 @@ async function startHost(
     bots,
     sessions,
     bot,
+    mainSessionId,
+    turns,
+    reports,
+    removeCompleted,
     inspectSpy,
     enableGitFetch: () => {
       gitFetchEnabled = true
@@ -622,6 +630,67 @@ describe(
       )
       expect(delivered || queued).toBe(true)
       expect(() => h.sessions.assertUserWritable(w.sessionId)).toThrow()
+    })
+
+    it('skips auto-archiving a local work session switched to project visibility via setBotWorkVisibility (#13808)', async () => {
+      const { dir, repo } = await makeTempRepo()
+      const h = await startHost(dir, repo, { autoArchiveFinishedBotWork: true })
+
+      const req = await h.bots.dispatch({
+        botId: h.bot.id,
+        targetHostId: null,
+        projectPath: repo,
+        title: 'Switch to project while running',
+        prompt: 'Inspect repo without changing files',
+        worktree: true,
+        source: { kind: 'main', sessionId: h.mainSessionId },
+      })
+      const sessionId = req.sessionId!
+      await vi.waitFor(() => expect(h.turns.length).toBeGreaterThan(0), { timeout: 10_000 })
+
+      h.sessions.setBotWorkVisibility(sessionId, 'project')
+      expect(h.sessions.botWorkVisibilityOf(h.sessions.summary(sessionId))).toBe('project')
+
+      h.turns.shift()!('end_turn')
+      await vi.waitFor(
+        async () => {
+          const list = await h.bots.workOf(h.bot.id)
+          expect(list.find((item) => item.id === req.id)?.status).toBe('delivered')
+          expect(h.reports.some((r) => r.includes('Switch to project while running'))).toBe(true)
+          expect(h.removeCompleted.has(sessionId)).toBe(true)
+        },
+        { timeout: 10_000 },
+      )
+      const internal = h.bots as unknown as {
+        deliveryCleaning: Set<string>
+        flushingReports: Map<string, number>
+      }
+      await vi.waitFor(
+        () => {
+          expect(internal.deliveryCleaning.has(req.id)).toBe(false)
+          expect(internal.flushingReports.size).toBe(0)
+        },
+        { timeout: 10_000 },
+      )
+
+      expect(h.sessions.worktreeState(sessionId)).toBe('removed')
+      await h.recheckProject(repo)
+      await h.sweepDeliveries()
+      expect(h.sessions.summary(sessionId).archivedAt).toBeNull()
+      expect(
+        (await h.bots.workOf(h.bot.id)).find((item) => item.id === req.id)?.archivedAt,
+      ).toBeNull()
+
+      // Switching back to bot_private after finish must not archive immediately on the toggle,
+      // and the subsequent sweep archives it once eligible again.
+      h.sessions.setBotWorkVisibility(sessionId, 'bot_private')
+      await Promise.resolve()
+      expect(h.sessions.summary(sessionId).archivedAt).toBeNull()
+      await h.sweepDeliveries()
+      expect(h.sessions.summary(sessionId).archivedAt).not.toBeNull()
+      expect(
+        (await h.bots.workOf(h.bot.id)).find((item) => item.id === req.id)?.archivedAt,
+      ).not.toBeNull()
     })
   },
 )

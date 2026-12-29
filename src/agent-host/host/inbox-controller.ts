@@ -39,6 +39,7 @@ export interface AutoArchiveSummaryInput {
 export interface HostInboxSessions {
   has(sessionId: string): boolean
   inboxSessionMeta(sessionId: string): InboxSessionMeta | null
+  beginAutoArchiveBotWork?(sessionId: string): (() => void) | null
   buildAutoArchiveFinished?(
     sessionId: string,
     fallbackDurationMs?: number,
@@ -255,23 +256,33 @@ export class HostInboxController {
     summary: AutoArchiveSummaryPayload,
     doArchive: (inboxItemId: string) => Promise<void>,
   ): Promise<void> {
-    const finished = await this.deps
-      .sessions()
-      .buildAutoArchiveFinished?.(sessionId, summary.durationMs)
-    const posted = await this.postAutoArchiveSummary(
-      sessionId,
-      {
-        title: summary.title,
-        context: summary.context,
-        ...(summary.notDone !== undefined ? { notDone: summary.notDone } : {}),
-        ...(summary.facts ? { facts: summary.facts } : {}),
-        ...(summary.link ? { link: summary.link } : {}),
-        ...(summary.suggestions ? { suggestions: summary.suggestions } : {}),
-        ...(finished ? { finished } : {}),
-      },
-      { botWork: true },
-    )
-    await doArchive(posted.id)
+    const sessions = this.deps.sessions()
+    const leave = sessions.beginAutoArchiveBotWork?.(sessionId)
+    if (leave === null) {
+      throw new HostError(
+        'conflict',
+        'Project-visible Bot work sessions are excluded from automatic archiving.',
+      )
+    }
+    try {
+      const finished = await sessions.buildAutoArchiveFinished?.(sessionId, summary.durationMs)
+      const posted = await this.postAutoArchiveSummary(
+        sessionId,
+        {
+          title: summary.title,
+          context: summary.context,
+          ...(summary.notDone !== undefined ? { notDone: summary.notDone } : {}),
+          ...(summary.facts ? { facts: summary.facts } : {}),
+          ...(summary.link ? { link: summary.link } : {}),
+          ...(summary.suggestions ? { suggestions: summary.suggestions } : {}),
+          ...(finished ? { finished } : {}),
+        },
+        { botWork: true },
+      )
+      await doArchive(posted.id)
+    } finally {
+      leave?.()
+    }
   }
 
   async answer(

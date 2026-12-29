@@ -6763,9 +6763,13 @@ export class BotManager {
   }
 
   /** Keeps the Bot ledger's `visibility` field in sync when a work session toggles visibility in place. */
-  onWorkVisibilityChanged(sessionId: string, visibility: BotWorkVisibility): void {
-    const req = this.findLatestRequestForSession(null, sessionId)
-    if (!req || req.visibility === visibility) return
+  onWorkVisibilityChanged(
+    sessionId: string,
+    visibility: BotWorkVisibility,
+    targetHostId: string | null = null,
+  ): void {
+    const req = this.findLatestRequestForSession(targetHostId, sessionId)
+    if (!req || req.workspace || req.visibility === visibility) return
     req.visibility = visibility
     req.updatedAt = this.now()
     void this.persistRequests()
@@ -11538,6 +11542,9 @@ export class BotManager {
     })
     request.sessionId = match.sessionId
     this.lastWaitingProbeFailure.delete(request.id)
+    if (!request.workspace && isBotWorkVisibility(st?.visibility)) {
+      request.visibility = st.visibility
+    }
     request.branch = typeof match.branch === 'string' ? match.branch : null
     request.worktree =
       useWorktree &&
@@ -15277,6 +15284,7 @@ export class BotManager {
         workPending: event.workPending === true,
         ...(event.archivedAt !== undefined ? { archivedAt: event.archivedAt } : {}),
         ...(event.interrupted !== undefined ? { interrupted: event.interrupted } : {}),
+        ...(isBotWorkVisibility(event.visibility) ? { visibility: event.visibility } : {}),
         ...(event.droppedCalls ? { droppedCalls: event.droppedCalls } : {}),
       }
       if (event.botRequestId && this.dispatchingRemote.has(event.botRequestId)) {
@@ -16898,6 +16906,7 @@ export class BotManager {
       lastTurnReason?: StopReason | 'failed' | 'limit' | null
       lastTurnContinuesAt?: number | null
       interrupted?: SessionInterrupted | null
+      visibility?: BotWorkVisibility
     },
   ): Promise<void> {
     const bot = this.bots.get(request.botId)
@@ -16911,8 +16920,12 @@ export class BotManager {
     resumeArrived(request, update)
     const prevBranch = request.branch
     const prevArchivedAt = request.archivedAt
+    const prevVisibility = request.visibility
     if (update.branch) request.branch = update.branch
     if (update.archivedAt) request.archivedAt = update.archivedAt
+    if (!request.workspace && isBotWorkVisibility(update.visibility)) {
+      request.visibility = update.visibility
+    }
     const newlyArchived = prevArchivedAt === null && request.archivedAt !== null
     let clearedStaleEscalation = false
     // 处于终态或已归档的任务绝不因被动会话状态更新重新打开；
@@ -17007,7 +17020,11 @@ export class BotManager {
         update.permissionCount > 0 ||
         (turnFailure === null && update.workPending === true)
       if (stillWaiting) {
-        if (request.branch !== prevBranch || request.archivedAt !== prevArchivedAt) {
+        if (
+          request.branch !== prevBranch ||
+          request.archivedAt !== prevArchivedAt ||
+          request.visibility !== prevVisibility
+        ) {
           request.updatedAt = this.now()
           await this.persistRequests()
           this.emitRequest(request)
@@ -17051,6 +17068,7 @@ export class BotManager {
           if (
             request.branch !== prevBranch ||
             request.archivedAt !== prevArchivedAt ||
+            request.visibility !== prevVisibility ||
             request.cutAt !== cutBefore
           ) {
             request.updatedAt = this.now()
@@ -17075,6 +17093,7 @@ export class BotManager {
             if (
               request.branch !== prevBranch ||
               request.archivedAt !== prevArchivedAt ||
+              request.visibility !== prevVisibility ||
               request.cutAt !== cutBefore
             ) {
               request.updatedAt = this.now()
@@ -17318,6 +17337,7 @@ export class BotManager {
       request.status === prevStatus &&
       request.branch === prevBranch &&
       request.archivedAt === prevArchivedAt &&
+      request.visibility === prevVisibility &&
       request.cutAt === cutBefore &&
       request.continuesAt === prevContinuesAt &&
       !clearedStaleEscalation

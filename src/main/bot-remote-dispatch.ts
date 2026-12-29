@@ -18,6 +18,7 @@ import {
   checkBotExtraFolderSafety,
   countHostWorkingSessions,
   isHomeRelativeBotFolderPath,
+  isBotWorkVisibility,
   isRestrictedBotScope,
   lastTurnError,
   type BotAccountContextData,
@@ -849,6 +850,9 @@ function remoteSessionState(summary: SessionSummary): BotWorkSessionState {
     ...(summary.botDroppedCalls ? { droppedCalls: summary.botDroppedCalls } : {}),
     ...(summary.archivedAt !== null ? { archivedAt: summary.archivedAt } : {}),
     ...(summary.interrupted ? { interrupted: summary.interrupted } : {}),
+    ...(summary.bot?.role === 'work' && isBotWorkVisibility(summary.bot.visibility)
+      ? { visibility: summary.bot.visibility }
+      : {}),
   }
 }
 
@@ -1130,6 +1134,9 @@ export function botRemoteSessionUpdateEvent(
     ...(summary.botDroppedCalls ? { droppedCalls: summary.botDroppedCalls } : {}),
     ...(summary.bot?.role === 'work' && summary.bot.requestId
       ? { botId: summary.bot.botId, botRequestId: summary.bot.requestId }
+      : {}),
+    ...(summary.bot?.role === 'work' && isBotWorkVisibility(summary.bot.visibility)
+      ? { visibility: summary.bot.visibility }
       : {}),
     ...(typeof summary.createdAt === 'number' ? { createdAt: summary.createdAt } : {}),
     ...(worktree !== undefined ? { worktree } : {}),

@@ -15,6 +15,7 @@ import {
   botRequestChatSession,
   type BotRemoteAnswer,
   type BotRequest,
+  type BotSessionRef,
 } from '@shared/bots'
 import { botChannelKey } from '@shared/plugin-bot-channels'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
@@ -3024,6 +3025,482 @@ describe('BotManager auto-archive finished Bot work (#7038)', () => {
       lastTurnReason: 'end_turn',
     })
     expect(archivedIds).not.toContain('routine-sess-1')
+  })
+})
+
+describe('BotManager auto-archive visibility and race guards (#13808)', () => {
+  let tmpDir: string
+  let h: ReturnType<typeof createHarness>
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-bot-auto-archive-vis-'))
+    h = createHarness(tmpDir)
+  })
+
+  afterEach(async () => {
+    await h.disposeAll()
+    await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  function makeAgentStatus(id: AgentId, name: string): AgentStatus {
+    return {
+      id,
+      name,
+      harnessId: id,
+      state: 'ready',
+      installed: true,
+      registered: true,
+      disabled: false,
+      kettuServer: { runs: true },
+      capabilities: { mcpHttp: true },
+    } as unknown as AgentStatus
+  }
+
+  async function setup(options?: {
+    onArchiveSession?: (sessionId: string) => Promise<void>
+    rejectRemoteArchive?: boolean
+  }) {
+    let clock = 1_700_000_300_000
+    let seq = 0
+    const archivedIds: string[] = []
+    const remoteArchived: Array<{ hostId: string; sessionId: string }> = []
+    const botRefs = new Map<string, BotSessionRef>()
+    const worktreeStates = new Map<string, 'active' | 'removed' | 'none'>()
+
+    h.bridge.archiveSession = vi.fn(async (sessionId: string) => {
+      if (options?.onArchiveSession) await options.onArchiveSession(sessionId)
+      archivedIds.push(sessionId)
+    })
+    h.bridge.createWorkSession = vi.fn(async (params) => {
+      const sessionId = `vis-work-${++seq}`
+      botRefs.set(sessionId, { ...params.bot })
+      worktreeStates.set(sessionId, params.worktree ? 'active' : 'none')
+      return {
+        sessionId,
+        branch: params.worktree ? `kettu/${sessionId}` : null,
+        worktree: params.worktree,
+      }
+    })
+    h.bridge.botRefOf = (sessionId) => botRefs.get(sessionId) ?? null
+    h.bridge.worktreeState = (sessionId) => worktreeStates.get(sessionId) ?? null
+    h.bridge.botWorkChange = vi.fn(async () => ({
+      base: 'dev',
+      added: 4,
+      removed: 1,
+      files: 1,
+      uncommitted: 0,
+    }))
+    h.bridge.removeBotWorktree = vi.fn(async (sessionId: string) => {
+      worktreeStates.set(sessionId, 'removed')
+      return 'removed' as const
+    })
+
+    const manager = h.makeManager({
+      now: () => clock,
+      reportDebounceMs: 5,
+      settings: () => ({ ...makeHostSettings(), autoArchiveFinishedBotWork: true }),
+      agents: () => [makeAgentStatus('claude-code', 'Claude Code')],
+      remote: async (call) => {
+        if (call.kind === 'list_targets') {
+          return {
+            ok: true,
+            data: [
+              {
+                hostId: 'remote-box',
+                name: 'Remote Box',
+                platform: 'linux',
+                online: true,
+                self: false,
+                projects: [{ path: '/srv/app', name: 'app' }],
+                agents: [{ id: 'claude-code', name: 'Claude Code', ready: true, mcp: true }],
+              },
+            ],
+          }
+        }
+        if (call.kind === 'dispatch_session') {
+          return { ok: true, data: { sessionId: `remote-vis-${++seq}`, branch: null } }
+        }
+        if (call.kind === 'read_session_reply') {
+          return { ok: true, data: 'Remote done.' }
+        }
+        if (call.kind === 'archive_session') {
+          if (options?.rejectRemoteArchive) {
+            return { ok: false, code: 'failed', message: 'conflict' }
+          }
+          remoteArchived.push({ hostId: call.hostId, sessionId: call.sessionId })
+          return { ok: true, data: null }
+        }
+        return { ok: true, data: null }
+      },
+    })
+    await manager.load()
+
+    const internal = manager as unknown as {
+      flushingReports: Map<string, number>
+      reportTimers: Map<string, ReturnType<typeof setTimeout>>
+      deliveryActions: {
+        sweepDeliveries: () => Promise<void>
+        maybeAutoArchiveFinishedWork: (request: BotRequest) => Promise<boolean>
+      }
+      requests: Map<string, BotRequest>
+    }
+    const finishLocal = (sessionId: string) =>
+      manager.onLocalSessionUpdate({
+        sessionId,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnEndedAt: (clock += 1000),
+        lastTurnReason: 'end_turn',
+      })
+    const finishRemote = (sessionId: string, visibility?: 'bot_private' | 'project') =>
+      manager.onRemoteEvent({
+        kind: 'session_update',
+        hostId: 'remote-box',
+        sessionId,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnEndedAt: (clock += 1000),
+        lastTurnReason: 'end_turn',
+        ...(visibility ? { visibility } : {}),
+      })
+    const waitReportsSettled = async (title: string) => {
+      await vi.waitFor(() => {
+        expect(h.sentMessages.some((m) => m.text.includes(title))).toBe(true)
+        expect(internal.reportTimers.size).toBe(0)
+        expect(internal.flushingReports.size).toBe(0)
+      })
+    }
+    const requestOf = async (botId: string, requestId: string) =>
+      (await manager.workOf(botId)).find((r) => r.id === requestId)
+
+    const privateBot = await manager.create({
+      name: 'PrivateBot',
+      handle: 'private-bot-vis',
+      agentId: 'claude-code',
+      grants: [
+        { kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' },
+        { kind: 'project', hostId: 'remote-box', path: '/srv/app', level: 'read' },
+      ],
+    })
+    const privateMain = await manager.ensureMainSession(privateBot.id)
+
+    const projectBot = await manager.create({
+      name: 'ProjectBot',
+      handle: 'project-bot-vis',
+      agentId: 'claude-code',
+      showWorkInProjects: true,
+      grants: [
+        { kind: 'project', hostId: null, path: '/Users/dev/app', level: 'read' },
+        { kind: 'project', hostId: 'remote-box', path: '/srv/app', level: 'read' },
+      ],
+    })
+    const projectMain = await manager.ensureMainSession(projectBot.id)
+
+    return {
+      manager,
+      internal,
+      privateBot,
+      privateMain,
+      projectBot,
+      projectMain,
+      botRefs,
+      archivedIds,
+      remoteArchived,
+      finishLocal,
+      finishRemote,
+      waitReportsSettled,
+      requestOf,
+    }
+  }
+
+  it('auto-archives bot_private work (with or without worktree) and skips explicit project work (including worktree: false and report: false)', async () => {
+    const fx = await setup()
+    const mergedDelivery = {
+      summary: 'Merged fix',
+      checks: [{ name: 'Tests', ok: true }],
+      checksMs: 100,
+      rule: 'merge to dev',
+      steps: [{ kind: 'merge' as const, state: 'done' as const, into: 'dev' }],
+    }
+
+    const reqPrivateRead = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Private read-only',
+      prompt: 'Inspect',
+      level: 'read',
+      visibility: 'bot_private',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    await fx.finishLocal(reqPrivateRead.sessionId!)
+    await vi.waitFor(() => expect(fx.archivedIds).toContain(reqPrivateRead.sessionId!))
+
+    const reqPrivateWt = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Private cleaned worktree',
+      prompt: 'Fix bug',
+      worktree: true,
+      visibility: 'bot_private',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    await fx.manager.reportDelivery(reqPrivateWt.sessionId!, mergedDelivery)
+    await fx.finishLocal(reqPrivateWt.sessionId!)
+    await vi.waitFor(() => expect(fx.archivedIds).toContain(reqPrivateWt.sessionId!))
+
+    const reqProjectQuiet = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Project explicit quiet',
+      prompt: 'Audit',
+      level: 'read',
+      worktree: false,
+      report: false,
+      visibility: 'project',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    await fx.finishLocal(reqProjectQuiet.sessionId!)
+    await fx.internal.deliveryActions.sweepDeliveries()
+    expect(fx.archivedIds).not.toContain(reqProjectQuiet.sessionId!)
+    expect((await fx.requestOf(fx.privateBot.id, reqProjectQuiet.id))?.status).toBe('delivered')
+    expect((await fx.requestOf(fx.privateBot.id, reqProjectQuiet.id))?.archivedAt).toBeNull()
+
+    const reqProjectWt = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Project cleaned worktree',
+      prompt: 'Fix collaboratively',
+      worktree: true,
+      visibility: 'project',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    await fx.manager.reportDelivery(reqProjectWt.sessionId!, mergedDelivery)
+    await fx.finishLocal(reqProjectWt.sessionId!)
+    await fx.waitReportsSettled('Project cleaned worktree')
+    await fx.internal.deliveryActions.sweepDeliveries()
+    expect(fx.archivedIds).not.toContain(reqProjectWt.sessionId!)
+    expect((await fx.requestOf(fx.privateBot.id, reqProjectWt.id))?.archivedAt).toBeNull()
+  })
+
+  it('inherits project visibility from showWorkInProjects while keeping workspace tasks bot_private', async () => {
+    const fx = await setup()
+
+    const reqInherited = await fx.manager.dispatch({
+      botId: fx.projectBot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Inherited project visibility',
+      prompt: 'Inspect project',
+      source: { kind: 'main', sessionId: fx.projectMain },
+    })
+    await fx.finishLocal(reqInherited.sessionId!)
+    await fx.waitReportsSettled('Inherited project visibility')
+    expect(fx.archivedIds).not.toContain(reqInherited.sessionId!)
+    expect((await fx.requestOf(fx.projectBot.id, reqInherited.id))?.archivedAt).toBeNull()
+
+    const reqWorkspace = await fx.manager.dispatch({
+      botId: fx.projectBot.id,
+      targetHostId: null,
+      projectPath: '',
+      workspace: true,
+      title: 'Workspace private task',
+      prompt: 'Run private scratch task',
+      source: { kind: 'main', sessionId: fx.projectMain },
+    })
+    await fx.finishLocal(reqWorkspace.sessionId!)
+    await vi.waitFor(() => expect(fx.archivedIds).toContain(reqWorkspace.sessionId!))
+    expect((await fx.requestOf(fx.projectBot.id, reqWorkspace.id))?.archivedAt).not.toBeNull()
+  })
+
+  it('skips auto-archive when switched in place to project without immediately archiving when switched back to bot_private', async () => {
+    const fx = await setup()
+
+    const reqToggled = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Toggled to project',
+      prompt: 'Check',
+      level: 'read',
+      visibility: 'bot_private',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    fx.botRefs.set(reqToggled.sessionId!, {
+      ...fx.botRefs.get(reqToggled.sessionId!)!,
+      visibility: 'project',
+    })
+    fx.manager.onWorkVisibilityChanged(reqToggled.sessionId!, 'project')
+    await fx.finishLocal(reqToggled.sessionId!)
+    await fx.waitReportsSettled('Toggled to project')
+    expect(fx.archivedIds).not.toContain(reqToggled.sessionId!)
+    expect((await fx.requestOf(fx.privateBot.id, reqToggled.id))?.archivedAt).toBeNull()
+
+    fx.botRefs.set(reqToggled.sessionId!, {
+      ...fx.botRefs.get(reqToggled.sessionId!)!,
+      visibility: 'bot_private',
+    })
+    fx.manager.onWorkVisibilityChanged(reqToggled.sessionId!, 'bot_private')
+    await fx.internal.deliveryActions.sweepDeliveries()
+    expect(fx.archivedIds).not.toContain(reqToggled.sessionId!)
+    expect((await fx.requestOf(fx.privateBot.id, reqToggled.id))?.archivedAt).toBeNull()
+
+    const reqLiveRefOnly = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Live ref project only',
+      prompt: 'Check',
+      level: 'read',
+      visibility: 'bot_private',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    fx.botRefs.set(reqLiveRefOnly.sessionId!, {
+      ...fx.botRefs.get(reqLiveRefOnly.sessionId!)!,
+      visibility: 'project',
+    })
+    await fx.finishLocal(reqLiveRefOnly.sessionId!)
+    await fx.waitReportsSettled('Live ref project only')
+    expect(fx.archivedIds).not.toContain(reqLiveRefOnly.sessionId!)
+  })
+
+  it('syncs remote visibility toggles via onWorkVisibilityChanged and remote session_update events', async () => {
+    const fx = await setup()
+
+    // Explicit and inherited remote project sessions stay unarchived.
+    const reqExplicit = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: 'remote-box',
+      projectPath: '/srv/app',
+      title: 'Remote explicit project',
+      prompt: 'Inspect remote',
+      visibility: 'project',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    await fx.finishRemote(reqExplicit.sessionId!)
+    await fx.waitReportsSettled('Remote explicit project')
+    expect(fx.remoteArchived).not.toContainEqual({
+      hostId: 'remote-box',
+      sessionId: reqExplicit.sessionId!,
+    })
+
+    const reqInherited = await fx.manager.dispatch({
+      botId: fx.projectBot.id,
+      targetHostId: 'remote-box',
+      projectPath: '/srv/app',
+      title: 'Remote inherited project',
+      prompt: 'Inspect remote',
+      source: { kind: 'main', sessionId: fx.projectMain },
+    })
+    await fx.finishRemote(reqInherited.sessionId!)
+    await fx.waitReportsSettled('Remote inherited project')
+    expect(fx.remoteArchived).not.toContainEqual({
+      hostId: 'remote-box',
+      sessionId: reqInherited.sessionId!,
+    })
+
+    // Remote bot_private -> project via onWorkVisibilityChanged stays unarchived.
+    const reqRemoteHookToggle = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: 'remote-box',
+      projectPath: '/srv/app',
+      title: 'Remote toggled via hook',
+      prompt: 'Inspect remote',
+      visibility: 'bot_private',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    fx.manager.onWorkVisibilityChanged(reqRemoteHookToggle.sessionId!, 'project', 'remote-box')
+    await fx.finishRemote(reqRemoteHookToggle.sessionId!)
+    await fx.waitReportsSettled('Remote toggled via hook')
+    expect(fx.remoteArchived).not.toContainEqual({
+      hostId: 'remote-box',
+      sessionId: reqRemoteHookToggle.sessionId!,
+    })
+    expect((await fx.requestOf(fx.privateBot.id, reqRemoteHookToggle.id))?.visibility).toBe(
+      'project',
+    )
+
+    // Remote bot_private -> project via session_update stays unarchived.
+    const reqRemoteEventToggle = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: 'remote-box',
+      projectPath: '/srv/app',
+      title: 'Remote toggled via event',
+      prompt: 'Inspect remote',
+      visibility: 'bot_private',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    await fx.finishRemote(reqRemoteEventToggle.sessionId!, 'project')
+    await fx.waitReportsSettled('Remote toggled via event')
+    expect(fx.remoteArchived).not.toContainEqual({
+      hostId: 'remote-box',
+      sessionId: reqRemoteEventToggle.sessionId!,
+    })
+    expect((await fx.requestOf(fx.privateBot.id, reqRemoteEventToggle.id))?.visibility).toBe(
+      'project',
+    )
+
+    // Remote project -> bot_private via session_update before turn end auto-archives.
+    const reqRemoteBackPrivate = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: 'remote-box',
+      projectPath: '/srv/app',
+      title: 'Remote switched back private',
+      prompt: 'Inspect remote',
+      visibility: 'project',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    await fx.finishRemote(reqRemoteBackPrivate.sessionId!, 'bot_private')
+    await vi.waitFor(() =>
+      expect(fx.remoteArchived).toContainEqual({
+        hostId: 'remote-box',
+        sessionId: reqRemoteBackPrivate.sessionId!,
+      }),
+    )
+    expect(
+      (await fx.requestOf(fx.privateBot.id, reqRemoteBackPrivate.id))?.archivedAt,
+    ).not.toBeNull()
+  })
+
+  it('does not mark request archived if local or remote auto-archive is rejected', async () => {
+    const fx = await setup({
+      onArchiveSession: async () => {
+        throw new Error('Only private Bot work sessions are eligible for automatic archiving.')
+      },
+      rejectRemoteArchive: true,
+    })
+
+    const reqLocalReject = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Local archive rejected',
+      prompt: 'Check',
+      level: 'read',
+      visibility: 'bot_private',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    await fx.finishLocal(reqLocalReject.sessionId!)
+    await fx.waitReportsSettled('Local archive rejected')
+    expect(fx.archivedIds).toEqual([])
+    expect((await fx.requestOf(fx.privateBot.id, reqLocalReject.id))?.archivedAt).toBeNull()
+
+    const reqRemoteReject = await fx.manager.dispatch({
+      botId: fx.privateBot.id,
+      targetHostId: 'remote-box',
+      projectPath: '/srv/app',
+      title: 'Remote archive rejected',
+      prompt: 'Check',
+      visibility: 'bot_private',
+      source: { kind: 'main', sessionId: fx.privateMain },
+    })
+    await fx.finishRemote(reqRemoteReject.sessionId!)
+    await fx.waitReportsSettled('Remote archive rejected')
+    expect(fx.remoteArchived).toEqual([])
+    expect((await fx.requestOf(fx.privateBot.id, reqRemoteReject.id))?.archivedAt).toBeNull()
   })
 })
 

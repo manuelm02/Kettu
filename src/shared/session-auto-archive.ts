@@ -1,6 +1,6 @@
 import type { SessionSummary } from './agent-host'
 import { botDeliveryWaits, isBotDeliveryPendingDecision, type BotDelivery } from './bot-delivery'
-import type { BotRequestSource, BotRequestStatus } from './bots'
+import type { BotRequestSource, BotRequestStatus, BotWorkVisibility } from './bots'
 import { canArchiveSession, type ArchivableSession } from './session-archive'
 import type { UserContent } from './thread'
 
@@ -260,6 +260,8 @@ export function collectFinishedArchivableIds(
 export interface BotWorkAutoArchiveInput {
   /** Whether `general.autoArchiveFinishedBotWork` is turned on. */
   enabled: boolean
+  /** Effective work-session visibility; collaborative `project` sessions stay in the project sidebar. */
+  visibility: BotWorkVisibility
   /** Current BotRequest status; only normally finished (`delivered`) work auto-archives. */
   status: BotRequestStatus
   /** Request source kind (`routine` runs own `origin: 'routine'` sessions, not `bot_work`). */
@@ -292,6 +294,7 @@ export interface BotWorkAutoArchiveInput {
  */
 export function shouldAutoArchiveFinishedBotWork(input: BotWorkAutoArchiveInput): boolean {
   if (!input.enabled) return false
+  if (input.visibility === 'project') return false
   if (input.status !== 'delivered') return false
   if (input.sourceKind === 'routine') return false
   if (input.archivedAt !== null || input.supersededBy || !input.sessionId) return false

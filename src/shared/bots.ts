@@ -3081,10 +3081,10 @@ export type BotRemoteEvent =
       seen?: true
       /** Webhook calls the work session took but never ran, by delivery id. */
       droppedCalls?: string[]
-      /** Owning Bot id when this summary belongs to a Bot work session. */
+      /** Owning Bot/request ids and current visibility for a Bot work session. */
       botId?: string
-      /** Owning Bot request id when this summary belongs to a Bot work session. */
       botRequestId?: string
+      visibility?: BotWorkVisibility
       /** Session creation timestamp (ms) reported by the remote host. */
       createdAt?: number
       /** Whether the remote work session runs in an active git worktree. */
@@ -3107,6 +3107,7 @@ export interface BotWorkSessionState extends BotWorker {
   archivedAt?: number | null
   pinnedAt?: number | null
   interrupted?: SessionInterrupted | null
+  visibility?: BotWorkVisibility
   /** A webhook's session whose permissions the owner never changed; absent otherwise. */
   outsideOnly?: true
   /** What comes from outside runs there at its own level, whatever the session's mode is. */

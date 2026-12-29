@@ -1709,6 +1709,7 @@ export class AgentHost {
       sessions: () => ({
         has: (id) => this.sessions.has(id),
         inboxSessionMeta: (id) => this.sessions.inboxSessionMeta(id),
+        beginAutoArchiveBotWork: (id) => this.sessions.beginAutoArchiveBotWork(id),
         buildAutoArchiveFinished: (id, fallbackMs) =>
           this.sessions.buildAutoArchiveFinished(id, fallbackMs),
         noteTurnPostedFailedInbox: (id) => this.sessions.noteTurnPostedFailedInbox(id),
@@ -3140,6 +3141,9 @@ export class AgentHost {
         isDirectUserTurn: (sessionId) => this.sessions.isDirectUserSessionTurn(sessionId),
         setBotWorkVisibility: (sessionId, visibility) => {
           this.sessions.setBotWorkVisibility(sessionId, visibility)
+        },
+        onRemoteBotWorkVisibilityChanged: (hostId, sessionId, visibility) => {
+          this.bots.onWorkVisibilityChanged(sessionId, visibility, hostId)
         },
         botFolderWork: (sessionId) => this.bots.isFolderWorkSession(sessionId),
         botFolderWorkLevel: (sessionId, botId) => this.bots.folderWorkLevel(sessionId, botId),

@@ -8004,6 +8004,67 @@ describe('Modules 1 & 2: Bot work visibility, unified authorized Project session
     expect(extToggle.structuredContent).toMatchObject({ code: 'not_allowed' })
   })
 
+  it('syncs the Home Host Bot ledger after remote set_session_visibility succeeds (#13808)', async () => {
+    const setRemoteSessionVisibility = vi.fn(async () => {})
+    const onRemoteBotWorkVisibilityChanged = vi.fn()
+    const remoteHost: HostBridgeTarget = {
+      hostId: 'remote-1',
+      name: 'Remote Box',
+      platform: 'linux',
+      online: true,
+      self: false,
+      projects: [{ path: '/srv/app', name: 'app' }],
+      agents: [],
+      load: { cpuPct: 10, memPct: 20, workingSessions: 0 },
+    }
+    const tools = new SessionTools({
+      info: (sid: string) =>
+        sid === 'bot-main'
+          ? { ...session('bot-main', null), origin: 'bot_main', botId: 'bot-a' }
+          : null,
+      agentName: () => 'Claude Code',
+      work: () => [],
+      isOwnerDirectBot: () => true,
+      botIdOfSession: (sid: string) => (sid === 'bot-main' ? 'bot-a' : null),
+      botUserSessionLevel: () => 'commands',
+      onRemoteBotWorkVisibilityChanged,
+      dispatcher: {
+        resolveHost: async (ref: string) => (ref === 'remote-1' ? remoteHost : null),
+        inspectRemoteSession: async () => ({
+          summary: {
+            id: 'remote-work',
+            title: 'Remote task',
+            agentId: 'claude-code',
+            projectPath: '/srv/app',
+            origin: 'bot_work',
+            status: 'ready',
+            permissionCount: 0,
+            archivedAt: null,
+            parentId: null,
+            createdAt: 1,
+            updatedAt: 1,
+            bot: { botId: 'bot-a', role: 'work', visibility: 'bot_private' },
+          },
+        }),
+        isRemoteStartedBy: () => false,
+        setRemoteSessionVisibility,
+      },
+    } as unknown as SessionToolsDeps)
+
+    const res = await tools.call(botCaller, 'set_session_visibility', {
+      host: 'remote-1',
+      id: 'remote-work',
+      visibility: 'project',
+    })
+    expect(res.isError).toBeUndefined()
+    expect(setRemoteSessionVisibility).toHaveBeenCalledWith('remote-1', 'remote-work', 'project')
+    expect(onRemoteBotWorkVisibilityChanged).toHaveBeenCalledWith(
+      'remote-1',
+      'remote-work',
+      'project',
+    )
+  })
+
   it('preserves cached paired hosts in SessionDispatcher on bridge timeout and falls back to Bot targets on cold miss (#5862)', async () => {
     let bridgeMode: 'ok' | 'timeout' | 'offline_empty_projects' | 'empty' = 'ok'
     const remoteHost: HostBridgeTarget = {

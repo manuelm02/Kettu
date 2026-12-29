@@ -394,6 +394,12 @@ export interface SessionToolsDeps {
   isDirectUserTurn?(sessionId: string): boolean
   /** Toggles a local `bot_work` session's visibility (`bot_private` ↔ `project`) in place. */
   setBotWorkVisibility?(sessionId: string, visibility: BotWorkVisibility): void
+  /** Syncs the Home Host Bot request ledger after a remote `bot_work` visibility change succeeds. */
+  onRemoteBotWorkVisibilityChanged?(
+    hostId: string,
+    sessionId: string,
+    visibility: BotWorkVisibility,
+  ): void
   /** The Bot's name and avatar, which head its message in the user's session. */
   botSender?(botId: string): { name: string; avatar?: BotAvatar } | null
   /** Sends a Bot's message into one of the user's sessions on this host, as a turn of its own. */
