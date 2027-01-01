@@ -16,7 +16,9 @@ import {
 import type { BotRequest, BotView } from '@shared/bots'
 import { agentInboxHostKey, isPendingBotWorktreeDelivery } from '@shared/home-inbox'
 import {
+  isBotChatSessionId,
   resolveSenderDisplayState,
+  shouldEmbedBotChatInInbox,
   type InboxGroupId,
   type InboxVisualKind,
 } from '@shared/inbox-groups'
@@ -163,6 +165,80 @@ export function userReplyTextOfItem(
   return null
 }
 
+function isBotSessionOnHost(
+  bot: BotView | null,
+  hostId: string | null,
+  sessionId: string,
+  sessionsById?: Readonly<Record<string, SessionSummary>>,
+): boolean {
+  const session = sessionsById?.[sessionId]
+  if (session?.origin === 'bot_work') return false
+  if (session?.origin === 'bot_main') return true
+  return isBotChatSessionId(bot, sessionId, hostId)
+}
+
+/**
+ * Resolves a Bot entry strictly within `hostId` so an unhydrated remote Bot never falls back
+ * to a local Bot sharing the same raw ID (and a local sender never resolves a remote Bot).
+ */
+export function resolveHostScopedBot(
+  botsById: Readonly<Record<string, BotView>>,
+  hostId: string | null,
+  candidateIds: readonly (string | null | undefined)[],
+): { botKeyId: string | null; bot: BotView | null } {
+  const checked = new Set<string>()
+  const tryKey = (key: string | null | undefined): { botKeyId: string; bot: BotView } | null => {
+    if (!key || checked.has(key)) return null
+    checked.add(key)
+    const found = botsById[key]
+    if (!found) return null
+    if (botHost(found.id) !== hostId) return null
+    return { botKeyId: found.id, bot: found }
+  }
+  for (const rawOrQualified of candidateIds) {
+    if (!rawOrQualified) continue
+    const explicitHost = botHost(rawOrQualified)
+    if (explicitHost === hostId) {
+      const direct = tryKey(rawOrQualified)
+      if (direct) return direct
+    }
+    const scoped = hostId ? botKey(hostId, rawBotId(rawOrQualified)) : rawBotId(rawOrQualified)
+    const matched = tryKey(scoped)
+    if (matched) return matched
+  }
+  return { botKeyId: null, bot: null }
+}
+
+/** Whether `sender` should embed the Bot's live chat instead of rendering `InboxMessageView`. */
+export function senderEmbedsBotChat(
+  sender: InboxSenderRow,
+  options?: {
+    sessionsById?: Readonly<Record<string, SessionSummary>>
+    keepBotChatOpen?: boolean
+    now?: number
+  },
+): boolean {
+  const sessionsById = options?.sessionsById
+  const allItems = sender.latest ? [sender.latest, ...sender.earlier] : sender.earlier
+  return shouldEmbedBotChatInInbox({
+    senderKind: sender.sender.kind,
+    hasBot: Boolean(sender.bot),
+    latest: sender.latest,
+    items: allItems,
+    hasPendingDelivery: sender.pendingDeliveries.length > 0,
+    botUnread: Boolean(sender.bot?.unread),
+    isItemFromBotChat: (sid) => {
+      if (sender.session && sender.session.id === sid) {
+        if (sender.session.origin === 'bot_work') return false
+        if (sender.session.origin === 'bot_main') return true
+      }
+      return isBotSessionOnHost(sender.bot, sender.hostId, sid, sessionsById)
+    },
+    keepBotChatOpen: options?.keepBotChatOpen,
+    ...(options?.now !== undefined ? { now: options.now } : {}),
+  })
+}
+
 /** Host-scoped sender key for renderer-side Inbox state (`<hostKey>:<kind>:<rawId>`). */
 export function inboxSenderHostKey(hostId: string | null, sender: AgentInboxSender): string {
   return `${agentInboxHostKey(hostId)}:${agentInboxSenderKey(sender)}`
@@ -226,6 +302,7 @@ function projectPlaceOf(
 /** Applies active 6-second pending/in-flight optimistic commits onto store snapshots without mutation. */
 function applyOptimisticCommits(
   byId: Readonly<Record<string, AgentInboxItem>>,
+  hosts: Readonly<Record<string, string | null>>,
   remindersById: Readonly<Record<string, SessionReminder>>,
   commits: readonly OptimisticInboxCommit[],
 ): {
@@ -240,11 +317,18 @@ function applyOptimisticCommits(
   const nextReminders: Record<string, SessionReminder> = { ...remindersById }
   const snoozedReminderBySender = new Map<string, { reminder: SessionReminder; until: number }>()
 
+  const matchesCommitSender = (itemId: string, existing: AgentInboxItem, senderKey: string) => {
+    const itemHostId = Object.prototype.hasOwnProperty.call(hosts, itemId)
+      ? (hosts[itemId] ?? null)
+      : null
+    return inboxSenderHostKey(itemHostId, resolveItemSender(existing)) === senderKey
+  }
+
   for (const commit of commits) {
     const ov = commit.overlay
     if (ov.kind === 'done') {
       const existing = nextById[ov.itemId]
-      if (!existing) continue
+      if (!existing || !matchesCommitSender(ov.itemId, existing, commit.senderKey)) continue
       const nextItems =
         typeof ov.answer === 'object' && ov.answer.items && existing.items
           ? existing.items.map((sub) => {
@@ -284,7 +368,7 @@ function applyOptimisticCommits(
       }
     } else if (ov.kind === 'later') {
       const existing = nextById[ov.itemId]
-      if (!existing) continue
+      if (!existing || !matchesCommitSender(ov.itemId, existing, commit.senderKey)) continue
       nextById[ov.itemId] = {
         ...existing,
         laterAt: ov.until,
@@ -292,7 +376,13 @@ function applyOptimisticCommits(
       }
     } else if (ov.kind === 'partial') {
       const existing = nextById[ov.itemId]
-      if (!existing || !existing.items) continue
+      if (
+        !existing ||
+        !existing.items ||
+        !matchesCommitSender(ov.itemId, existing, commit.senderKey)
+      ) {
+        continue
+      }
       nextById[ov.itemId] = {
         ...existing,
         unread: false,
@@ -354,6 +444,7 @@ export function buildInboxSenders(input: BuildInboxSendersInput): {
 
   const overlaid = applyOptimisticCommits(
     input.byId,
+    hosts,
     input.remindersById,
     input.optimisticCommits ?? [],
   )
@@ -439,28 +530,18 @@ export function buildInboxSenders(input: BuildInboxSendersInput): {
     const qualifiedBotId = hostId ? botKey(hostId, sender.id) : sender.id
     const explicitItemBotId =
       sender.kind === 'bot'
-        ? items[0]?.botId && botsById[items[0].botId]
-          ? items[0].botId
-          : qualifiedBotId
+        ? (items[0]?.botId ?? qualifiedBotId)
         : (items.find((item) => item.botId)?.botId ?? null)
-    const botKeyId =
-      sender.kind === 'bot'
-        ? explicitItemBotId
-        : explicitItemBotId
-          ? botsById[explicitItemBotId]
-            ? explicitItemBotId
-            : hostId && botsById[botKey(hostId, rawBotId(explicitItemBotId))]
-              ? botKey(hostId, rawBotId(explicitItemBotId))
-              : botsById[rawBotId(explicitItemBotId)]
-                ? rawBotId(explicitItemBotId)
-                : (Object.values(botsById).find(
-                    (b) => rawBotId(b.id) === rawBotId(explicitItemBotId),
-                  )?.id ?? null)
-          : null
-    const bot = botKeyId ? (botsById[botKeyId] ?? botsById[sender.id] ?? null) : null
+    const resolvedBot = resolveHostScopedBot(
+      botsById,
+      hostId,
+      sender.kind === 'bot' ? [explicitItemBotId, qualifiedBotId, sender.id] : [explicitItemBotId],
+    )
+    const botKeyId = resolvedBot.botKeyId ?? (sender.kind === 'bot' ? qualifiedBotId : null)
+    const bot = resolvedBot.bot
     const routineKeyId = sender.kind === 'routine' ? routineKey(hostId, sender.id) : null
     const routine = routineKeyId
-      ? (routinesById[routineKeyId] ?? routinesById[sender.id] ?? null)
+      ? (routinesById[routineKeyId] ?? (hostId === null ? (routinesById[sender.id] ?? null) : null))
       : null
     const task = sender.kind === 'task' ? (tasksById[sender.id] ?? null) : null
 
@@ -475,6 +556,7 @@ export function buildInboxSenders(input: BuildInboxSendersInput): {
       hasPendingDelivery: pendingDeliveries.length > 0,
       isMuted,
       botUnread: Boolean(bot?.unread),
+      isItemFromBotChat: (sid) => isBotSessionOnHost(bot, hostId, sid, sessionsById),
       now,
     })
 
@@ -794,6 +876,7 @@ export function computeInboxBadge(input: ComputeInboxBadgeInput): ComputedInboxB
 
   const overlaid = applyOptimisticCommits(
     input.byId,
+    hosts,
     input.remindersById,
     input.optimisticCommits ?? [],
   )
@@ -915,10 +998,10 @@ export function computeInboxBadge(input: ComputeInboxBadgeInput): ComputedInboxB
     if (sender.kind === 'bot') {
       const qualifiedBotId = hostId ? botKey(hostId, sender.id) : sender.id
       const firstBotId = items[0]?.botId
-      const firstBot = firstBotId ? watchBot(firstBotId) : undefined
-      const botKeyId = firstBot ? firstBotId! : qualifiedBotId
-      const bot = watchBot(botKeyId) ?? watchBot(sender.id)
-      botUnread = Boolean(bot?.unread)
+      const firstBot =
+        firstBotId && botHost(firstBotId) === hostId ? watchBot(firstBotId) : undefined
+      const bot = firstBot ?? watchBot(qualifiedBotId)
+      botUnread = Boolean(bot && botHost(bot.id) === hostId && bot.unread)
     }
 
     const display = resolveSenderDisplayState({

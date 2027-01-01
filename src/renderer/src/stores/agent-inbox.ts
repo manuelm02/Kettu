@@ -17,14 +17,19 @@ import {
 } from '@shared/agent-inbox'
 import { cutText } from '@shared/whole-text'
 import {
+  agentInboxHostGuardError,
   agentInboxHostKey,
   AgentInboxPageLoad,
   applyAgentInboxArchiveReports,
   applyAgentInboxEvent,
   applyAgentInboxMarkAllRead,
+  applyGuardedAgentInboxMutationResult,
   createEmptyAgentInboxState,
+  isAgentInboxItemOwnedByHost,
   removeAgentInboxHost,
+  resolveExpectedAgentInboxHost,
   rollbackAgentInboxArchiveReports,
+  rollbackGuardedAgentInboxMutation,
   type AgentInboxArchiveHostFailure,
   type AgentInboxArchiveReportsResult,
   type AgentInboxChangedPayload,
@@ -49,6 +54,107 @@ interface HostLoad {
 /** The load each host is in, which a later one of the host takes over from. */
 const loads = new Map<string | null, HostLoad>()
 
+/** Monotonic close generation per remote host so pre-disconnect mutations never write back after reconnect. */
+const hostCloseGeneration = new Map<string, number>()
+
+interface InFlightItemEntry {
+  latestSeq: number
+  hostId: string | null
+  inFlightCount: number
+  /** Confirmed state captured before the first overlapping optimistic mutation in the chain. */
+  confirmedBaseline: AgentInboxItem | null
+  /** Bumped whenever an authoritative server push/snapshot updates this item on `hostId`. */
+  serverEventVersion: number
+}
+
+/** Monotonic per-item mutation tracker; entries are removed as soon as `inFlightCount` reaches 0. */
+let itemMutationSeq = 0
+const inFlightItemMutations = new Map<string, InFlightItemEntry>()
+
+function hostGenerationOf(hostId: string | null): number {
+  return hostId === null ? 0 : (hostCloseGeneration.get(hostId) ?? 0)
+}
+
+function recordServerItemForInFlight(hostId: string | null, item: AgentInboxItem): void {
+  const entry = inFlightItemMutations.get(item.id)
+  if (!entry) return
+  if (entry.hostId !== hostId) {
+    inFlightItemMutations.delete(item.id)
+    return
+  }
+  entry.serverEventVersion += 1
+  entry.confirmedBaseline = item
+}
+
+function beginItemMutation(id: string, hostId: string | null, prev: AgentInboxItem | undefined) {
+  const seq = ++itemMutationSeq
+  const hostGen = hostGenerationOf(hostId)
+  const existing = inFlightItemMutations.get(id)
+  let entry: InFlightItemEntry
+  if (existing && existing.hostId === hostId && existing.inFlightCount > 0) {
+    existing.latestSeq = seq
+    existing.inFlightCount += 1
+    entry = existing
+  } else {
+    entry = {
+      latestSeq: seq,
+      hostId,
+      inFlightCount: 1,
+      confirmedBaseline: prev ?? null,
+      serverEventVersion: 0,
+    }
+    inFlightItemMutations.set(id, entry)
+  }
+  const startServerVersion = entry.serverEventVersion
+  const isHostLive = () => hostGenerationOf(hostId) === hostGen
+  const isLatest = () => {
+    const active = inFlightItemMutations.get(id)
+    return active === entry && active.latestSeq === seq && active.hostId === hostId
+  }
+  return {
+    isStillCurrent(state: AgentInboxStoreState, optimistic: AgentInboxItem | null): boolean {
+      if (!isHostLive() || !isLatest()) return false
+      if (!isAgentInboxItemOwnedByHost(state, id, hostId)) return false
+      return optimistic === null || state.byId[id] === optimistic
+    },
+    canWriteResult(state: AgentInboxStoreState, item: AgentInboxItem): boolean {
+      if (!isHostLive() || !isLatest() || !isAgentInboxItemOwnedByHost(state, id, hostId)) {
+        return false
+      }
+      if (entry.serverEventVersion !== startServerVersion) {
+        const current = state.byId[id]
+        if (current && current.updatedAt >= item.updatedAt) return false
+      }
+      return true
+    },
+    recordConfirmed(item: AgentInboxItem): void {
+      const active = inFlightItemMutations.get(id)
+      if (!isHostLive() || active !== entry || active.hostId !== hostId) return
+      if (
+        active.confirmedBaseline === null ||
+        item.updatedAt >= active.confirmedBaseline.updatedAt
+      ) {
+        active.confirmedBaseline = item
+      }
+    },
+    rollbackTarget(fallback: AgentInboxItem): AgentInboxItem {
+      const active = inFlightItemMutations.get(id)
+      if (active === entry && active.confirmedBaseline !== null) {
+        return active.confirmedBaseline
+      }
+      return fallback
+    },
+    finish(): void {
+      const active = inFlightItemMutations.get(id)
+      if (active !== entry) return
+      active.inFlightCount = Math.max(0, active.inFlightCount - 1)
+      if (active.inFlightCount === 0) {
+        inFlightItemMutations.delete(id)
+      }
+    },
+  }
+}
+
 interface AgentInboxStore extends AgentInboxStoreState {
   /** Local host completed initial load (even if empty or unsupported). */
   loaded: boolean
@@ -60,10 +166,19 @@ interface AgentInboxStore extends AgentInboxStoreState {
   load(hostId?: string | null): Promise<OverviewLoadResult>
   receive(event: AgentInboxChangedPayload, hostId: string | null): void
   hostClosed(hostId: string): void
-  answer(id: string, answer: AgentInboxAnswer, label?: string): Promise<AgentInboxItem>
+  answer(
+    id: string,
+    answer: AgentInboxAnswer,
+    label?: string,
+    options?: { expectedHostId?: string | null },
+  ): Promise<AgentInboxItem>
   markRead(id: string, unread?: boolean): Promise<void>
   markAllRead(): Promise<void>
-  later(id: string, until?: number): Promise<AgentInboxItem>
+  later(
+    id: string,
+    until?: number,
+    options?: { expectedHostId?: string | null },
+  ): Promise<AgentInboxItem>
   reopen(id: string): Promise<AgentInboxItem>
   archive(id: string): Promise<AgentInboxItem>
   muteSender(hostId: string | null, sender: AgentInboxSender, muted: boolean): Promise<void>
@@ -109,7 +224,10 @@ export const useAgentInboxStore = create<AgentInboxStore>()((set, get) => ({
           })
           if (taken()) return other()
           cursor = result.nextCursor
-          for (const item of result.items) learnAgentInboxHost(item.id, hostId)
+          for (const item of result.items) {
+            learnAgentInboxHost(item.id, hostId)
+            recordServerItemForInFlight(hostId, item)
+          }
           // The first page shows at once, and the rest fills in below it.
           set((state) => {
             const next = pages.page(state, result.items, cursor === undefined)
@@ -171,14 +289,29 @@ export const useAgentInboxStore = create<AgentInboxStore>()((set, get) => ({
 
   receive(event, hostId) {
     loads.get(hostId)?.pages.event(event)
-    if (event.item) {
+    if (event.removedId) {
+      inFlightItemMutations.delete(event.removedId)
+    } else if (event.allRead) {
+      for (const entry of inFlightItemMutations.values()) {
+        if (entry.hostId !== hostId) continue
+        entry.serverEventVersion += 1
+        if (entry.confirmedBaseline?.unread) {
+          entry.confirmedBaseline = { ...entry.confirmedBaseline, unread: false }
+        }
+      }
+    } else if (event.item) {
       learnAgentInboxHost(event.item.id, hostId)
+      recordServerItemForInFlight(hostId, event.item)
     }
     set((state) => applyAgentInboxEvent(state, hostId, event))
   },
 
   hostClosed(hostId) {
     loads.delete(hostId)
+    hostCloseGeneration.set(hostId, (hostCloseGeneration.get(hostId) ?? 0) + 1)
+    for (const [id, entry] of inFlightItemMutations) {
+      if (entry.hostId === hostId) inFlightItemMutations.delete(id)
+    }
     set((state) => {
       const next = removeAgentInboxHost(state, hostId)
       const hKey = agentInboxHostKey(hostId)
@@ -191,9 +324,15 @@ export const useAgentInboxStore = create<AgentInboxStore>()((set, get) => ({
     })
   },
 
-  async answer(id, answer, label) {
+  async answer(id, answer, label, options) {
+    const hostCheck = resolveExpectedAgentInboxHost(get().hosts, id, options?.expectedHostId)
+    if (!hostCheck.ok) {
+      throw agentInboxHostGuardError(hostCheck.reason)
+    }
     const prev = get().byId[id]
-    const hostId = get().hosts[id] ?? null
+    const hostId = hostCheck.hostId
+    const hadHostEntry = isAgentInboxItemOwnedByHost(get(), id, hostId)
+    const guard = beginItemMutation(id, hostId, prev)
     const trimmedLabel = label?.trim()
     const wireLabel = trimmedLabel
       ? trimmedLabel.length > AGENT_INBOX_LIMITS.maxLabelChars
@@ -206,9 +345,9 @@ export const useAgentInboxStore = create<AgentInboxStore>()((set, get) => ({
       (sessionArchived(useSessionsStore.getState().byId, prev.sessionId) ||
         prev.sessionArchived === true),
     )
+    let optimistic: AgentInboxItem | null = null
     if (prev) {
       const at = Date.now()
-      let optimistic: AgentInboxItem
       if (typeof answer === 'object' && answer.items && answer.items.length > 0 && prev.items) {
         const answersById = new Map(answer.items.map((entry) => [entry.itemId, entry]))
         const nextItems = prev.items.map((sub) => {
@@ -268,7 +407,7 @@ export const useAgentInboxStore = create<AgentInboxStore>()((set, get) => ({
           },
         }
       }
-      set((state) => applyAgentInboxEvent(state, hostId, { item: optimistic }))
+      set((state) => applyAgentInboxEvent(state, hostId, { item: optimistic! }))
     }
     const callAnswer = () =>
       hostAt(hostId, 'agentInbox.answer', {
@@ -291,7 +430,7 @@ export const useAgentInboxStore = create<AgentInboxStore>()((set, get) => ({
           prev !== undefined &&
           code === 'unavailable' &&
           /no longer available/i.test(msg)
-        if (!legacyArchivedRefusal) throw firstErr
+        if (!legacyArchivedRefusal || !guard.isStillCurrent(get(), optimistic)) throw firstErr
         // Older host without auto-unarchive in `agentInbox.answer`: restore first, then retry.
         // If unarchive fails (e.g. session was genuinely deleted), surface the original error.
         try {
@@ -299,30 +438,71 @@ export const useAgentInboxStore = create<AgentInboxStore>()((set, get) => ({
         } catch {
           throw firstErr
         }
+        if (!guard.isStillCurrent(get(), optimistic)) throw firstErr
         ;({ item } = await callAnswer())
       }
-      learnAgentInboxHost(item.id, hostId)
-      set((state) => applyAgentInboxEvent(state, hostId, { item }))
+      guard.recordConfirmed(item)
+      if (
+        hadHostEntry
+          ? guard.canWriteResult(get(), item)
+          : !Object.prototype.hasOwnProperty.call(get().hosts, item.id)
+      ) {
+        learnAgentInboxHost(item.id, hostId)
+        set((state) =>
+          hadHostEntry
+            ? guard.canWriteResult(state, item)
+              ? applyGuardedAgentInboxMutationResult(state, hostId, item, optimistic)
+              : state
+            : !Object.prototype.hasOwnProperty.call(state.hosts, item.id)
+              ? applyAgentInboxEvent(state, hostId, { item })
+              : state,
+        )
+      }
       return item
     } catch (caught) {
-      if (prev) {
-        set((state) => applyAgentInboxEvent(state, hostId, { item: prev }))
+      if (prev && optimistic) {
+        const baseline = guard.rollbackTarget(prev)
+        set((state) =>
+          guard.isStillCurrent(state, optimistic)
+            ? rollbackGuardedAgentInboxMutation(state, id, hostId, optimistic, baseline)
+            : state,
+        )
       }
       throw caught
+    } finally {
+      guard.finish()
     }
   },
 
   async markRead(id, unread = false) {
-    const prev = get().byId[id]
+    const snapshot = get()
+    const prev = snapshot.byId[id]
     if (!prev || prev.unread === unread) return
-    const hostId = get().hosts[id] ?? null
-    set((state) => applyAgentInboxEvent(state, hostId, { item: { ...prev, unread } }))
+    const hasHostEntry = Object.prototype.hasOwnProperty.call(snapshot.hosts, id)
+    const hostId = hasHostEntry ? (snapshot.hosts[id] ?? null) : null
+    const guard = beginItemMutation(id, hostId, prev)
+    const optimistic: AgentInboxItem = { ...prev, unread }
+    set((state) => applyAgentInboxEvent(state, hostId, { item: optimistic }))
     try {
       const { item } = await hostAt(hostId, 'agentInbox.markRead', { id, unread })
-      learnAgentInboxHost(item.id, hostId)
-      set((state) => applyAgentInboxEvent(state, hostId, { item }))
+      guard.recordConfirmed(item)
+      if (guard.canWriteResult(get(), item)) {
+        learnAgentInboxHost(item.id, hostId)
+        set((state) =>
+          guard.canWriteResult(state, item)
+            ? applyGuardedAgentInboxMutationResult(state, hostId, item, optimistic)
+            : state,
+        )
+      }
     } catch {
-      set((state) => applyAgentInboxEvent(state, hostId, { item: prev }))
+      const baseline = guard.rollbackTarget(prev)
+      set((state) =>
+        guard.isStillCurrent(state, optimistic)
+          ? rollbackGuardedAgentInboxMutation(state, id, hostId, optimistic, baseline)
+          : state,
+      )
+    } finally {
+      guard.finish()
     }
   },
 
@@ -340,35 +520,62 @@ export const useAgentInboxStore = create<AgentInboxStore>()((set, get) => ({
     }
   },
 
-  async later(id, until) {
+  async later(id, until, options) {
+    const hostCheck = resolveExpectedAgentInboxHost(get().hosts, id, options?.expectedHostId)
+    if (!hostCheck.ok) {
+      throw agentInboxHostGuardError(hostCheck.reason)
+    }
     const prev = get().byId[id]
-    const hostId = get().hosts[id] ?? null
+    const hostId = hostCheck.hostId
+    const hadHostEntry = isAgentInboxItemOwnedByHost(get(), id, hostId)
+    const guard = beginItemMutation(id, hostId, prev)
     const targetUntil = until ?? Date.now() + AGENT_INBOX_DEFAULT_LATER_MS
-    if (prev) {
-      set((state) =>
-        applyAgentInboxEvent(state, hostId, {
-          item: {
-            ...prev,
-            unread: false,
-            laterAt: targetUntil,
-            updatedAt: Date.now(),
-          },
-        }),
-      )
+    const optimistic: AgentInboxItem | null = prev
+      ? {
+          ...prev,
+          unread: false,
+          laterAt: targetUntil,
+          updatedAt: Date.now(),
+        }
+      : null
+    if (optimistic) {
+      set((state) => applyAgentInboxEvent(state, hostId, { item: optimistic }))
     }
     try {
       const { item } = await hostAt(hostId, 'agentInbox.later', {
         id,
         ...(until !== undefined ? { until } : {}),
       })
-      learnAgentInboxHost(item.id, hostId)
-      set((state) => applyAgentInboxEvent(state, hostId, { item }))
+      guard.recordConfirmed(item)
+      if (
+        hadHostEntry
+          ? guard.canWriteResult(get(), item)
+          : !Object.prototype.hasOwnProperty.call(get().hosts, item.id)
+      ) {
+        learnAgentInboxHost(item.id, hostId)
+        set((state) =>
+          hadHostEntry
+            ? guard.canWriteResult(state, item)
+              ? applyGuardedAgentInboxMutationResult(state, hostId, item, optimistic)
+              : state
+            : !Object.prototype.hasOwnProperty.call(state.hosts, item.id)
+              ? applyAgentInboxEvent(state, hostId, { item })
+              : state,
+        )
+      }
       return item
     } catch (caught) {
-      if (prev) {
-        set((state) => applyAgentInboxEvent(state, hostId, { item: prev }))
+      if (prev && optimistic) {
+        const baseline = guard.rollbackTarget(prev)
+        set((state) =>
+          guard.isStillCurrent(state, optimistic)
+            ? rollbackGuardedAgentInboxMutation(state, id, hostId, optimistic, baseline)
+            : state,
+        )
       }
       throw caught
+    } finally {
+      guard.finish()
     }
   },
 
@@ -621,4 +828,9 @@ export function agentInboxHostOpened(hostId: string): void {
 /** The connection to another host ended: drop its cached inbox messages. */
 export function agentInboxHostClosed(hostId: string): void {
   useAgentInboxStore.getState().hostClosed(hostId)
+}
+
+/** Exposes active in-flight per-item mutation map size for lifecycle-cleanup tests. */
+export function _getInFlightItemMutationCountForTests(): number {
+  return inFlightItemMutations.size
 }

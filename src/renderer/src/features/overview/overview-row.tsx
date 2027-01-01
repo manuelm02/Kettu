@@ -57,7 +57,13 @@ import { useRenameSelection } from '@renderer/lib/rename-selection'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
 import { hostSupportsSidebarPins, useProjectsStore } from '@renderer/stores/projects'
 import { isMarkedUnread, resumeInterruptedSession, sessionTitle } from '@renderer/stores/sessions'
-import { openNewSubSession, openRoutine, openSession, openTask } from '@renderer/stores/view'
+import {
+  openBot,
+  openNewSubSession,
+  openRoutine,
+  openSession,
+  openTask,
+} from '@renderer/stores/view'
 import { useHostName } from '@renderer/stores/window-host'
 import { OverviewFlowGraph, ProgressPie, SegmentedFlowRing } from './overview-flow-graph'
 import { overviewRowStatusLine, type OverviewWorkItem } from './overview-model'
@@ -208,6 +214,7 @@ function RowLeadIcon({
 
 function RowMoreMenu({
   item,
+  canOpenFull,
   onOpenFull,
   renameMenu,
   onRequestStop,
@@ -215,6 +222,7 @@ function RowMoreMenu({
   onOpenChange,
 }: {
   item: OverviewWorkItem
+  canOpenFull: boolean
   onOpenFull: () => void
   renameMenu: ReturnType<typeof useRenaming>['menu']
   onRequestStop: (item: OverviewWorkItem) => void
@@ -308,13 +316,15 @@ function RowMoreMenu({
         onClick={(e) => e.stopPropagation()}
       >
         <DropdownMenuGroup>
-          <DropdownMenuItem onClick={onOpenFull}>
+          <DropdownMenuItem disabled={!canOpenFull} onClick={onOpenFull}>
             <MenuGlyph icon={LinkSquare02Icon} />
             {item.kind === 'flow'
               ? t('overview.menu.openFlow')
               : item.kind === 'time'
                 ? t('overview.menu.openRoutine')
-                : t('overview.menu.openSession')}
+                : session === null && item.inboxSender
+                  ? t('overview.detail.handleInInbox')
+                  : t('overview.menu.openSession')}
           </DropdownMenuItem>
 
           {pinPlan && task && (
@@ -416,6 +426,7 @@ export const OverviewRow = memo(function OverviewRow({
   now,
   onSelect,
   onSelectStep,
+  onOpenInboxSender,
   onTogglePick,
   onToggleSubs,
   onRequestStop,
@@ -434,6 +445,7 @@ export const OverviewRow = memo(function OverviewRow({
   now: number
   onSelect: (item: OverviewWorkItem) => void
   onSelectStep: (item: OverviewWorkItem, stepId: string) => void
+  onOpenInboxSender?: (senderKey: string) => void
   onTogglePick: (key: string) => void
   onToggleSubs: (key: string) => void
   onRequestStop: (item: OverviewWorkItem) => void
@@ -461,6 +473,13 @@ export const OverviewRow = memo(function OverviewRow({
     return () => obs.disconnect()
   }, [item.kind])
 
+  const canOpenFullTarget =
+    item.kind === 'flow' ||
+    item.kind === 'time' ||
+    Boolean(item.activitySession?.node.summary ?? item.idleNode?.summary) ||
+    Boolean(item.inboxSender && onOpenInboxSender) ||
+    Boolean(item.bot)
+
   const openFullTarget = () => {
     if (item.kind === 'flow') {
       openTask(item.id)
@@ -471,12 +490,21 @@ export const OverviewRow = memo(function OverviewRow({
       return
     }
     const summary = item.activitySession?.node.summary ?? item.idleNode?.summary
-    if (!summary) return
-    if (summary.origin === 'bot_main' && summary.bot?.botId) {
-      openBotChat(summary.bot.botId, summary.id, null)
+    if (summary) {
+      if (summary.origin === 'bot_main' && summary.bot?.botId) {
+        openBotChat(summary.bot.botId, summary.id, null)
+        return
+      }
+      openSession(summary.id, summary.projectPath)
       return
     }
-    openSession(summary.id, summary.projectPath)
+    if (item.inboxSender && onOpenInboxSender) {
+      onOpenInboxSender(item.inboxSender.key)
+      return
+    }
+    if (item.bot) {
+      openBot(item.bot.id)
+    }
   }
 
   const handleRowActivate = () => {
@@ -634,6 +662,7 @@ export const OverviewRow = memo(function OverviewRow({
           )}
           <RowMoreMenu
             item={item}
+            canOpenFull={canOpenFullTarget}
             onOpenFull={openFullTarget}
             renameMenu={rename.menu}
             onRequestStop={onRequestStop}

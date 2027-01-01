@@ -5,6 +5,12 @@
 import { useMemo } from 'react'
 import type { AgentInboxItem } from '@shared/agent-inbox'
 import { showsFailure, type SessionSummary } from '@shared/agent-host'
+import { resolveShownBotChatSession } from '@shared/bots'
+import {
+  isBotChatSessionId,
+  resolveActiveRootSessionId,
+  resolveBotInboxTargetSessionId,
+} from '@shared/inbox-groups'
 import { getProjectOwnershipIndex } from '@shared/project-ownership'
 import type { RoutineView } from '@shared/routines'
 import { sessionKey } from '@shared/session-keys'
@@ -28,6 +34,7 @@ import {
 } from '@renderer/features/sidebar/use-activity-sessions'
 import { routineHost, routineKey } from '@renderer/lib/host'
 import { useAgentInboxStore } from '@renderer/stores/agent-inbox'
+import { useBotsStore } from '@renderer/stores/bots'
 import { isAway, shownHosts, useOtherHosts } from '@renderer/stores/hosts'
 import { isProjectArchived, useProjectsStore } from '@renderer/stores/projects'
 import {
@@ -89,15 +96,7 @@ export function rootSessionIdOf(
   sessionId: string,
   sessionsById: Readonly<Record<string, SessionSummary>>,
 ): string {
-  let cur = sessionId
-  const seen = new Set<string>()
-  while (cur && !seen.has(cur)) {
-    seen.add(cur)
-    const parentId = sessionsById[cur]?.parentId
-    if (!parentId || !sessionsById[parentId]) break
-    cur = parentId
-  }
-  return cur
+  return resolveActiveRootSessionId(sessionId, sessionsById) ?? sessionId
 }
 
 export function buildTaskStepSessionMap(
@@ -140,6 +139,17 @@ export function isCancelledOrArchivedTaskSender(
   return task?.status === 'cancelled' || task?.archivedAt != null
 }
 
+function isSenderSessionBotChat(
+  sender: InboxSenderRow,
+  sessionId: string,
+  sessionsById: Readonly<Record<string, SessionSummary>>,
+): boolean {
+  const session = sessionsById[sessionId]
+  if (session?.origin === 'bot_work') return false
+  if (session?.origin === 'bot_main') return true
+  return isBotChatSessionId(sender.bot, sessionId, sender.hostId)
+}
+
 /**
  * Resolves the canonical Overview/Inbox deduplication key for an `InboxSenderRow`
  * (`task:<id>`, `routine:<id>`, `session:<rootId>`, or `inbox:<senderKey>`).
@@ -148,6 +158,7 @@ export function canonicalWaitingKeyForSender(
   sender: InboxSenderRow,
   sessionsById: Readonly<Record<string, SessionSummary>>,
   taskIdByStepSession: ReadonlyMap<string, string>,
+  botChatShown?: Readonly<Record<string, string>>,
 ): string {
   if (sender.sender.kind === 'task') {
     return `task:${sender.task?.id ?? sender.sender.id}`
@@ -160,14 +171,27 @@ export function canonicalWaitingKeyForSender(
     return `routine:${sender.routine?.id ?? routineKey(sender.hostId, sender.sender.id)}`
   }
   if (sender.sender.kind === 'bot') {
-    const mainSessionId = sender.bot?.mainSessionId ?? sender.sessionId
-    if (mainSessionId && sessionsById[mainSessionId]) {
-      return `session:${rootSessionIdOf(mainSessionId, sessionsById)}`
+    const targetSessionId = resolveBotInboxTargetSessionId({
+      sessionId: sender.sessionId,
+      latest: sender.latest,
+      hasPendingDelivery: sender.pendingDeliveries.length > 0,
+      shownChatSessionId: sender.bot
+        ? resolveShownBotChatSession(sender.bot, botChatShown)
+        : undefined,
+      bot: sender.bot,
+      sessionsById,
+      isItemFromBotChat: (sid) => isSenderSessionBotChat(sender, sid, sessionsById),
+    })
+    if (targetSessionId) {
+      return `session:${targetSessionId}`
     }
     return `inbox:${sender.key}`
   }
-  if (sender.sessionId && sessionsById[sender.sessionId]) {
-    return `session:${rootSessionIdOf(sender.sessionId, sessionsById)}`
+  if (sender.sessionId) {
+    const activeRoot = resolveActiveRootSessionId(sender.sessionId, sessionsById, {
+      requirePresent: true,
+    })
+    if (activeRoot) return `session:${activeRoot}`
   }
   return `inbox:${sender.key}`
 }
@@ -193,11 +217,11 @@ export function indexSendersAndFailures(
   inboxById: Readonly<Record<string, AgentInboxItem>>,
   sessionsById: Readonly<Record<string, SessionSummary>>,
   taskIdByStepSession: ReadonlyMap<string, string>,
+  botChatShown?: Readonly<Record<string, string>>,
 ) {
   const senderBySession = new Map<string, InboxSenderRow>()
   const senderByTask = new Map<string, InboxSenderRow>()
   const senderByRoutine = new Map<string, InboxSenderRow>()
-  const senderByBot = new Map<string, InboxSenderRow>()
   const putIfStronger = (map: Map<string, InboxSenderRow>, key: string, next: InboxSenderRow) => {
     const prev = map.get(key)
     if (!prev) {
@@ -223,13 +247,32 @@ export function indexSendersAndFailures(
       const owningTaskId = taskIdByStepSession.get(sender.sessionId)
       if (owningTaskId) {
         putIfStronger(senderByTask, owningTaskId, sender)
-      } else {
-        const rootId = rootSessionIdOf(sender.sessionId, sessionsById)
-        putIfStronger(senderBySession, rootId, sender)
+        continue
       }
     }
-    if (sender.sender.kind === 'bot' && sender.bot)
-      putIfStronger(senderByBot, sender.bot.id, sender)
+    if (sender.sender.kind === 'bot') {
+      const targetSessionId = resolveBotInboxTargetSessionId({
+        sessionId: sender.sessionId,
+        latest: sender.latest,
+        hasPendingDelivery: sender.pendingDeliveries.length > 0,
+        shownChatSessionId: sender.bot
+          ? resolveShownBotChatSession(sender.bot, botChatShown)
+          : undefined,
+        bot: sender.bot,
+        sessionsById,
+        isItemFromBotChat: (sid) => isSenderSessionBotChat(sender, sid, sessionsById),
+      })
+      if (targetSessionId) {
+        putIfStronger(senderBySession, targetSessionId, sender)
+      }
+      continue
+    }
+    if (sender.sessionId) {
+      const rootId = resolveActiveRootSessionId(sender.sessionId, sessionsById, {
+        requirePresent: true,
+      })
+      if (rootId) putIfStronger(senderBySession, rootId, sender)
+    }
   }
 
   const failedInboxByRoutine = new Map<string, AgentInboxItem>()
@@ -239,7 +282,7 @@ export function indexSendersAndFailures(
     if (!prev || msg.createdAt > prev.createdAt) failedInboxByRoutine.set(msg.routineId, msg)
   }
 
-  return { senderBySession, senderByTask, senderByRoutine, senderByBot, failedInboxByRoutine }
+  return { senderBySession, senderByTask, senderByRoutine, failedInboxByRoutine }
 }
 
 /**
@@ -275,6 +318,7 @@ export function collectOverviewWaitingTargets(input: {
   hosts: readonly (string | null)[] | null
   awayHosts: ReadonlySet<string>
   clearedSessionIds?: ReadonlySet<string>
+  botChatShown?: Readonly<Record<string, string>>
 }): OverviewWaitingTarget[] {
   const {
     activityList,
@@ -287,12 +331,19 @@ export function collectOverviewWaitingTargets(input: {
     hosts,
     awayHosts,
     clearedSessionIds,
+    botChatShown,
   } = input
   const ownership = getProjectOwnershipIndex(projects)
   const taskIdByStepSession = buildTaskStepSessionMap(tasksById)
   const allTaskIdByStepSession = buildTaskStepSessionMap(tasksById, { includeArchived: true })
-  const { senderBySession, senderByTask, senderByRoutine, senderByBot, failedInboxByRoutine } =
-    indexSendersAndFailures(inboxSenders, inboxById, sessionsById, taskIdByStepSession)
+  const { senderBySession, senderByTask, senderByRoutine, failedInboxByRoutine } =
+    indexSendersAndFailures(
+      inboxSenders,
+      inboxById,
+      sessionsById,
+      taskIdByStepSession,
+      botChatShown,
+    )
 
   const byKey = new Map<string, OverviewWaitingTarget>()
   const activeSessionIds = new Set<string>()
@@ -323,9 +374,7 @@ export function collectOverviewWaitingTargets(input: {
     const { summary } = entry.node
     activeSessionIds.add(summary.id)
     const subs = collectSubsessions(entry.node)
-    const sender =
-      senderBySession.get(summary.id) ??
-      (summary.origin === 'bot_main' && entry.botId ? (senderByBot.get(entry.botId) ?? null) : null)
+    const sender = senderBySession.get(summary.id) ?? null
     const ownWaiting = entry.bucket === 'waiting' && !clearedSessionIds?.has(summary.id)
     const subWaiting = subs.some((sub) => sub.state === 'wait' && !clearedSessionIds?.has(sub.id))
     if (ownWaiting || subWaiting || Boolean(sender?.hasHandOff && !sender.isMuted)) {
@@ -414,7 +463,12 @@ export function collectOverviewWaitingTargets(input: {
     if (isCancelledOrArchivedTaskSender(sender, tasksById, sessionsById, allTaskIdByStepSession)) {
       continue
     }
-    const key = canonicalWaitingKeyForSender(sender, sessionsById, taskIdByStepSession)
+    const key = canonicalWaitingKeyForSender(
+      sender,
+      sessionsById,
+      taskIdByStepSession,
+      botChatShown,
+    )
     put({
       key,
       title: sender.name,
@@ -459,6 +513,7 @@ export function useOverviewWaitingTargets(): OverviewWaitingTarget[] {
   const sessionsById = useSessionsStore((s) => s.byId)
   const tasksById = useTasksStore((s) => s.summaries)
   const projects = useProjectsStore((s) => s.projects)
+  const botChatShown = useBotsStore((s) => s.chatShown)
   const answeredOptimistic = useInboxRequestsStore((s) => s.answeredOptimistic)
   const requestBuckets = useInboxRequestsStore((s) => s.bySession)
   const others = useOtherHosts()
@@ -492,6 +547,7 @@ export function useOverviewWaitingTargets(): OverviewWaitingTarget[] {
         hosts,
         awayHosts,
         clearedSessionIds,
+        botChatShown,
       }),
     [
       activityList,
@@ -504,6 +560,7 @@ export function useOverviewWaitingTargets(): OverviewWaitingTarget[] {
       hosts,
       awayHosts,
       clearedSessionIds,
+      botChatShown,
     ],
   )
 }

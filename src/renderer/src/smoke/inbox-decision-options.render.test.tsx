@@ -205,6 +205,7 @@ describe('Inbox hand_off decision options (#13471)', () => {
         item.id,
         { option: 'opt_a', text: 'Go ahead' },
         'Plan A',
+        { expectedHostId: null },
       )
       expect(
         sharedAgentInbox.shouldNotifySessionOnInboxAnswer(item, {

@@ -12,7 +12,11 @@ import type { SessionReminder } from '@shared/session-reminders'
 import { TooltipProvider } from '@renderer/components/ui/tooltip'
 import InboxPage from '@renderer/features/inbox/inbox-page'
 import { InboxSenderList } from '@renderer/features/inbox/inbox-sidebar-list'
-import { inboxUndoQueue, useInboxUiStore } from '@renderer/features/inbox/inbox-store'
+import {
+  inboxMessageStateKey,
+  inboxUndoQueue,
+  useInboxUiStore,
+} from '@renderer/features/inbox/inbox-store'
 import {
   buildInboxSenders,
   inboxSenderHostKey,
@@ -422,7 +426,11 @@ describe('Overview entry visibility, partial items, 6s undo, and auto-advance', 
     // Commit failed -> item returns to To do with picks restored.
     expect(answerSpy).toHaveBeenCalledTimes(1)
     expect(document.querySelector('[data-group="todo"]')).toBeTruthy()
-    expect(Object.keys(useInboxUiStore.getState().itemPicks[multi.id] ?? {})).toHaveLength(3)
+    const multiKey = inboxMessageStateKey(
+      inboxSenderHostKey(null, resolveItemSender(multi)),
+      multi.id,
+    )
+    expect(Object.keys(useInboxUiStore.getState().itemPicks[multiKey] ?? {})).toHaveLength(3)
   })
 })
 

@@ -2399,4 +2399,176 @@ describe('OverviewPage render smoke', () => {
       resetInboxRequestsStore()
     }
   })
+
+  it('mounts Overview Inbox and standalone InboxPage cleanly for Bot webhook cards and pending deliveries', async () => {
+    applyLanguage('en')
+    resetInboxRequestsStore()
+    inboxUndoQueue.clearForTest()
+    const now = Date.now()
+    const base = Object.values(useSessionsStore.getState().byId)[0]!
+    const existingBot = Object.values(useBotsStore.getState().byId)[0]!
+
+    const opsBot = {
+      ...existingBot,
+      id: 'bot-ops',
+      name: 'Ops Bot',
+      handle: 'ops',
+      mainSessionId: 's-ops-main',
+      defaultChatId: 'main',
+      unread: false,
+      chats: [
+        {
+          id: 'main',
+          kind: 'main' as const,
+          sessionId: 's-ops-main',
+          title: '',
+          archived: false,
+          createdAt: now - 30 * 60_000,
+          updatedAt: now - 5 * 60_000,
+        },
+        {
+          id: 'tracker',
+          kind: 'user' as const,
+          sessionId: 's-ops-tracker',
+          title: 'Release Tracker',
+          archived: false,
+          createdAt: now - 20 * 60_000,
+          updatedAt: now - 4 * 60_000,
+        },
+      ],
+    }
+
+    useBotsStore.setState({
+      byId: { [opsBot.id]: opsBot },
+      homes: { [opsBot.id]: null },
+      requestsById: {},
+      chatShown: {},
+    })
+    useTasksStore.setState({ summaries: {}, views: {}, hosts: {} })
+    useRoutinesStore.setState({ byId: {}, order: [] })
+    useSessionsStore.setState({
+      byId: {
+        's-ops-main': {
+          ...base,
+          id: 's-ops-main',
+          origin: 'bot_main',
+          title: 'Ops Bot',
+          status: 'ready',
+          attention: 'unread',
+          permissionCount: 0,
+          archivedAt: null,
+          pinnedAt: null,
+          empty: undefined,
+          interrupted: null,
+          bot: { botId: opsBot.id, botName: opsBot.name, role: 'main' },
+          updatedAt: now - 5 * 60_000,
+        },
+        's-ops-tracker': {
+          ...base,
+          id: 's-ops-tracker',
+          origin: 'bot_main',
+          title: 'Release Tracker',
+          status: 'ready',
+          attention: 'unread',
+          permissionCount: 0,
+          archivedAt: null,
+          pinnedAt: null,
+          empty: undefined,
+          interrupted: null,
+          bot: { botId: opsBot.id, botName: opsBot.name, role: 'main' },
+          updatedAt: now - 4 * 60_000,
+        },
+        's-webhook-alert': {
+          ...base,
+          id: 's-webhook-alert',
+          origin: 'bot_work',
+          title: 'Webhook alert',
+          status: 'ready',
+          attention: 'none',
+          permissionCount: 0,
+          archivedAt: null,
+          pinnedAt: null,
+          empty: undefined,
+          interrupted: null,
+          bot: { botId: opsBot.id, botName: opsBot.name, role: 'work' },
+          updatedAt: now - 60_000,
+        },
+      },
+    })
+    useAgentInboxStore.setState({
+      byId: {
+        'ibx-webhook-fail': {
+          id: 'ibx-webhook-fail',
+          sessionId: 's-webhook-alert',
+          botId: opsBot.id,
+          sender: { kind: 'bot', id: opsBot.id },
+          agentId: 'codex',
+          kind: 'failed',
+          renderKind: 'decision',
+          title: 'Example service alert',
+          context: 'A webhook check reported an error in Example service.',
+          taskTitle: 'Webhook alert',
+          createdAt: now - 60_000,
+          updatedAt: now - 60_000,
+          unread: false,
+          status: 'open',
+          options: [
+            { id: 'fix', title: 'Investigate and fix', recommended: true },
+            { id: 'ignore', title: 'Ignore' },
+          ],
+        },
+      },
+      hosts: { 'ibx-webhook-fail': null },
+      mutedByHost: {},
+      supportsV2ByHost: { local: true },
+      loadedHosts: { local: true },
+      loaded: true,
+    })
+
+    useOverviewUiStore.getState().setTab('inbox')
+    const first = render(
+      <TooltipProvider delay={0}>
+        <OverviewPage />
+      </TooltipProvider>,
+    )
+    await settle()
+    first.unmount()
+
+    const second = render(
+      <TooltipProvider delay={0}>
+        <InboxPage />
+      </TooltipProvider>,
+    )
+    await settle()
+    second.unmount()
+
+    useAgentInboxStore.setState({ byId: {}, hosts: {} })
+    useBotsStore.setState((s) => ({
+      ...s,
+      requestsById: {
+        'req-del-1': {
+          id: 'req-del-1',
+          botId: opsBot.id,
+          title: 'Example delivery',
+          status: 'delivered',
+          archivedAt: null,
+          supersededBy: null,
+          updatedAt: now - 1_000,
+          delivery: {
+            kind: 'worktree',
+            branch: 'fix/example',
+            summary: 'Ready to review',
+            steps: [],
+          },
+        } as never,
+      },
+    }))
+    const third = render(
+      <TooltipProvider delay={0}>
+        <OverviewPage />
+      </TooltipProvider>,
+    )
+    await settle()
+    third.unmount()
+  })
 })

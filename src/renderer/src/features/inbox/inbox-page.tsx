@@ -8,7 +8,12 @@ import './inbox.css'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { InboxIcon, TickDouble02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { partitionInboxSenders } from '@shared/inbox-groups'
+import {
+  isBotChatSessionId,
+  nextHeldBotChatSenderKey,
+  partitionInboxSenders,
+  resolveAutoReadPlan,
+} from '@shared/inbox-groups'
 import { resolveLastViewedSessionTarget } from '@shared/sidebar-activity-signals'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { lazyPart } from '@renderer/components/lazy-part'
@@ -27,11 +32,15 @@ import {
   setInboxShownBot,
   useViewStore,
 } from '@renderer/stores/view'
-import { InboxMessageView, InboxSenderTopBar } from './inbox-message-view'
+import {
+  BotPendingDeliveriesButton,
+  InboxMessageView,
+  InboxSenderTopBar,
+} from './inbox-message-view'
 import { InboxSenderList, InboxUndoBannerBar } from './inbox-sidebar-list'
 import { useInboxUiStore } from './inbox-store'
 import { RequestBar } from './request-bar'
-import { useInboxSenders } from './senders-model'
+import { senderEmbedsBotChat, useInboxSenders } from './senders-model'
 
 const BotWorkbench = lazyPart(() => import('@renderer/features/bots/bot-workbench'))
 
@@ -96,13 +105,16 @@ export default function InboxPage({ embedded = false }: { embedded?: boolean } =
   const narrowOpened = useInboxUiStore((s) => s.narrowOpened)
   const heldUnreadSenderKey = useInboxUiStore((s) => s.heldUnreadSenderKey)
   const heldNewsSenderKey = useInboxUiStore((s) => s.heldNewsSenderKey)
+  const heldBotChatSenderKey = useInboxUiStore((s) => s.heldBotChatSenderKey)
   const seenCollapsed = useInboxUiStore((s) => s.seenCollapsed)
   const undoBanner = useInboxUiStore((s) => s.undoBanner)
   const optimisticCommitsCount = useInboxUiStore((s) => s.optimisticCommits.length)
   const selectSender = useInboxUiStore((s) => s.selectSender)
   const closeNarrowMessage = useInboxUiStore((s) => s.closeNarrowMessage)
   const setReadingPaneState = useInboxUiStore((s) => s.setReadingPaneState)
+  const setHeldBotChatSenderKey = useInboxUiStore((s) => s.setHeldBotChatSenderKey)
   const botChatShown = useBotsStore((s) => s.chatShown)
+  const sessionsById = useSessionsStore((s) => s.byId)
   const replyInputRef = useRef<HTMLInputElement>(null)
   const hadSendersRef = useRef(false)
 
@@ -160,25 +172,39 @@ export default function InboxPage({ embedded = false }: { embedded?: boolean } =
     return () => setReadingPaneState(false, null)
   }, [visibleReadingSenderKey, setReadingPaneState])
 
-  // Clear manual-unread and news-hold state when leaving Inbox so returning opens cleanly.
+  // Clear manual-unread, news-hold, and Bot chat hold state when leaving Inbox.
   useEffect(
     () => () => {
       const ui = useInboxUiStore.getState()
       ui.holdSenderUnread(null)
       ui.clearHeldNews()
+      ui.setHeldBotChatSenderKey(null)
     },
     [],
   )
 
-  // Tell `view` whenever a Bot is visibly open inside Inbox; in a narrow window, only after drilling in.
+  // Tell `view` whenever a Bot's live chat is visibly embedded inside Inbox; in a narrow window,
+  // only after drilling in. Structured Inbox cards render `InboxMessageView` instead.
+  const readingVisible = (!narrow || narrowOpened) && selectedSender !== null
+  const selectedEmbedsBotChat = Boolean(
+    selectedSender &&
+    senderEmbedsBotChat(selectedSender, {
+      sessionsById,
+      keepBotChatOpen: heldBotChatSenderKey === selectedSender.key,
+    }),
+  )
+  const nextHeldBotChat = nextHeldBotChatSenderKey({
+    readingVisible,
+    senderKey: selectedSender?.key ?? null,
+    embedsBotChat: selectedEmbedsBotChat,
+  })
   const visibleInboxBotId =
-    (!narrow || narrowOpened) && selectedSender?.sender.kind === 'bot' && selectedSender.bot
-      ? selectedSender.bot.id
-      : null
+    readingVisible && selectedEmbedsBotChat ? (selectedSender?.bot?.id ?? null) : null
   useLayoutEffect(() => {
+    setHeldBotChatSenderKey(nextHeldBotChat)
     setInboxShownBot(visibleInboxBotId)
     return () => setInboxShownBot(null)
-  }, [visibleInboxBotId])
+  }, [nextHeldBotChat, visibleInboxBotId, setHeldBotChatSenderKey])
 
   // Sync default selection on wide windows so the sidebar row highlights the displayed sender.
   useEffect(() => {
@@ -198,6 +224,11 @@ export default function InboxPage({ embedded = false }: { embedded?: boolean } =
     }
   }, [narrow, senders, allClearShown, selectedSenderKey, visualOrder, selectSender])
 
+  const shownBotChatSessionId =
+    selectedEmbedsBotChat && selectedSender?.bot
+      ? resolveShownBotChatSession(selectedSender.bot, botChatShown)
+      : null
+
   // Auto-mark-read ONLY while the window is in the foreground and the user hasn't manually
   // marked this sender unread while staying on it. Marks both Inbox items and the session read.
   useEffect(() => {
@@ -206,22 +237,42 @@ export default function InboxPage({ embedded = false }: { embedded?: boolean } =
     if (narrow && !narrowOpened) return
     if (heldUnreadSenderKey === selectedSender.key) return
 
-    const unreadIds = [
-      ...(selectedSender.latest?.unread ? [selectedSender.latest.id] : []),
-      ...selectedSender.earlier.filter((m) => m.unread).map((m) => m.id),
-    ]
-    const sessionNeedsRead =
-      Boolean(selectedSender.sessionId) &&
-      (unreadIds.length > 0 ||
-        (selectedSender.session?.attention === 'unread' && !selectedSender.session.manualUnread))
+    const plan = resolveAutoReadPlan({
+      senderKind: selectedSender.sender.kind,
+      hostId: selectedSender.hostId,
+      latest: selectedSender.latest,
+      earlier: selectedSender.earlier,
+      embedsBotChat: selectedEmbedsBotChat,
+      senderSessionId: selectedSender.sessionId,
+      shownBotChatSessionId,
+      isItemFromBotChat: (sid) =>
+        sessionsById[sid]?.origin === 'bot_work'
+          ? false
+          : sessionsById[sid]?.origin === 'bot_main'
+            ? true
+            : isBotChatSessionId(selectedSender.bot, sid, selectedSender.hostId),
+      isSessionUnread: (sid) => {
+        const s = sessionsById[sid]
+        return Boolean(s && s.attention === 'unread' && !s.manualUnread)
+      },
+    })
 
-    for (const id of unreadIds) {
+    for (const id of plan.itemIds) {
       void useAgentInboxStore.getState().markRead(id, false)
     }
-    if (sessionNeedsRead && selectedSender.sessionId) {
-      void markSessionUnread(selectedSender.sessionId, false).catch(() => {})
+    if (plan.sessionId) {
+      void markSessionUnread(plan.sessionId, false).catch(() => {})
     }
-  }, [inForeground, selectedSender, narrow, narrowOpened, heldUnreadSenderKey])
+  }, [
+    inForeground,
+    selectedSender,
+    selectedEmbedsBotChat,
+    shownBotChatSessionId,
+    sessionsById,
+    narrow,
+    narrowOpened,
+    heldUnreadSenderKey,
+  ])
 
   // Keyboard navigation: Up/Down change sender in visual group order, R focuses Reply.
   useEffect(() => {
@@ -366,27 +417,20 @@ export default function InboxPage({ embedded = false }: { embedded?: boolean } =
     )
   }
 
-  // Bot sender: opens the Bot's own chat directly inside the main sheet.
-  if (selectedSender.sender.kind === 'bot' && selectedSender.bot) {
+  const botReviewButton = <BotPendingDeliveriesButton sender={selectedSender} />
+
+  // Bot sender without an active structured Inbox card: opens the Bot's own chat directly inside
+  // the main sheet.
+  if (selectedEmbedsBotChat && selectedSender.bot) {
     const bot = selectedSender.bot
-    const shownSessionId = resolveShownBotChatSession(bot, botChatShown) ?? bot.mainSessionId
+    const shownSessionId = resolveShownBotChatSession(bot, botChatShown)
     if (shownSessionId) {
       const botHeader = (
         <InboxSenderTopBar
           sender={selectedSender}
           narrow={narrow}
-          extraEnd={
-            selectedSender.pendingDeliveries.length > 0 ? (
-              <button
-                type="button"
-                className="k-ib-btn app-region-no-drag"
-                data-kind="main"
-                onClick={() => openBot(bot.id)}
-              >
-                {t('inbox.bot.reviewWork', { count: selectedSender.pendingDeliveries.length })}
-              </button>
-            ) : undefined
-          }
+          hideOpenSession
+          extraEnd={botReviewButton}
           onAfterRemove={handleAfterRemove}
         />
       )
@@ -407,12 +451,13 @@ export default function InboxPage({ embedded = false }: { embedded?: boolean } =
     )
   }
 
-  // Standard message reading view (session, routine, or workflow task).
+  // Standard message reading view (session, routine, workflow task, or Bot Inbox card).
   return (
     <div className="k-ib-sheet" data-kettu-region={regionAttr}>
       <InboxMessageView
         sender={selectedSender}
         narrow={narrow}
+        extraEnd={botReviewButton}
         replyInputRef={replyInputRef}
         onAfterRemove={handleAfterRemove}
       />

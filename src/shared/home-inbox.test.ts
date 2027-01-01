@@ -4,10 +4,12 @@ import { shouldNotifySessionOnInboxAnswer, type AgentInboxItem } from './agent-i
 import { botDeliveryWaits, type BotDelivery } from './bot-delivery'
 import type { BotRequest, BotView } from './bots'
 import {
+  agentInboxHostGuardError,
   AgentInboxPageLoad,
   applyAgentInboxArchiveReports,
   applyAgentInboxEvent,
   applyAgentInboxMarkAllRead,
+  applyGuardedAgentInboxMutationResult,
   applyOverviewUndoResult,
   blockingTagToneOf,
   buildRunningNowTasks,
@@ -20,6 +22,7 @@ import {
   formatOverviewUndoFailures,
   groupOverviewDecisions,
   homeMessageViewModeOf,
+  isAgentInboxItemOwnedByHost,
   isPendingBotWorktreeDelivery,
   matchesOverviewHostFilter,
   messageTagToneOf,
@@ -30,12 +33,14 @@ import {
   refreshOverviewHosts,
   removeAgentInboxHost,
   resolveDefaultOverviewTab,
+  resolveExpectedAgentInboxHost,
   resolveHomeKeyAction,
   resolveHomeMessagePrimary,
   resolveHomeMessageSentFeedback,
   resolveOverviewRefreshHosts,
   resolveTaskPanelStatus,
   rollbackAgentInboxArchiveReports,
+  rollbackGuardedAgentInboxMutation,
   selectDoneAgentInboxItems,
   selectOpenAgentInboxItems,
   selectOverviewSignInAgents,
@@ -2057,5 +2062,104 @@ describe('Recent deliveries', () => {
     expect([...discardedDeliverySessions([discarded, merged])]).toEqual(['s-discarded'])
     const again = { ...merged, sessionId: 's-discarded' }
     expect(discardedDeliverySessions([discarded, again]).size).toBe(0)
+  })
+})
+
+describe('resolveExpectedAgentInboxHost', () => {
+  it('rejects missing or mismatched host ownership instead of falling back to local host', () => {
+    const hosts: Record<string, string | null> = {
+      'item-local': null,
+      'item-remote': 'host-a',
+    }
+    expect(resolveExpectedAgentInboxHost(hosts, 'item-local', null)).toEqual({
+      ok: true,
+      hostId: null,
+    })
+    expect(resolveExpectedAgentInboxHost(hosts, 'item-remote', 'host-a')).toEqual({
+      ok: true,
+      hostId: 'host-a',
+    })
+    // Remote host disconnected and purged its entries -> must reject, never fall back to local.
+    expect(resolveExpectedAgentInboxHost({}, 'item-remote', 'host-a')).toEqual({
+      ok: false,
+      reason: 'missing',
+    })
+    // Item ID reassigned to local or another host -> must reject.
+    expect(resolveExpectedAgentInboxHost({ 'item-remote': null }, 'item-remote', 'host-a')).toEqual(
+      {
+        ok: false,
+        reason: 'mismatch',
+      },
+    )
+    expect(
+      resolveExpectedAgentInboxHost({ 'item-remote': 'host-b' }, 'item-remote', 'host-a'),
+    ).toEqual({
+      ok: false,
+      reason: 'mismatch',
+    })
+    // Without expectedHostId, keeps backward-compatible fallback.
+    expect(resolveExpectedAgentInboxHost({}, 'item-unknown')).toEqual({ ok: true, hostId: null })
+    expect(agentInboxHostGuardError('missing').message).toMatch(/no longer connected/i)
+    expect(agentInboxHostGuardError('mismatch').message).toMatch(/original host/i)
+  })
+
+  it('guards mutation write-back and rollback against host disconnect or same-ID takeover', () => {
+    const prevA = makeInboxItem({ id: 'shared-1', title: 'Host A prev', updatedAt: 100 })
+    const optA = { ...prevA, unread: false, updatedAt: 110 }
+    const confirmedA = { ...prevA, unread: false, updatedAt: 120 }
+    const itemB = makeInboxItem({ id: 'shared-1', title: 'Host B item', updatedAt: 90 })
+
+    // Rollback succeeds only while state still holds exact optimistic object on host-a.
+    const liveA = {
+      ...createEmptyAgentInboxState(),
+      byId: { 'shared-1': optA },
+      hosts: { 'shared-1': 'host-a' },
+    }
+    expect(isAgentInboxItemOwnedByHost(liveA, 'shared-1', 'host-a')).toBe(true)
+    expect(
+      rollbackGuardedAgentInboxMutation(liveA, 'shared-1', 'host-a', optA, prevA).byId['shared-1'],
+    ).toBe(prevA)
+
+    // After host-a disconnects (empty state), neither write-back nor rollback resurrects the entry.
+    const disconnected = createEmptyAgentInboxState()
+    expect(applyGuardedAgentInboxMutationResult(disconnected, 'host-a', confirmedA, optA)).toBe(
+      disconnected,
+    )
+    expect(rollbackGuardedAgentInboxMutation(disconnected, 'shared-1', 'host-a', optA, prevA)).toBe(
+      disconnected,
+    )
+
+    // After host-b takes over the same ID, host-a write-back and rollback are both no-ops.
+    const takenByB = {
+      ...createEmptyAgentInboxState(),
+      byId: { 'shared-1': itemB },
+      hosts: { 'shared-1': 'host-b' },
+    }
+    expect(applyGuardedAgentInboxMutationResult(takenByB, 'host-a', confirmedA, optA)).toBe(
+      takenByB,
+    )
+    expect(rollbackGuardedAgentInboxMutation(takenByB, 'shared-1', 'host-a', optA, prevA)).toBe(
+      takenByB,
+    )
+
+    // Newer or same-millisecond live event on the same host is preserved over a stale RPC response.
+    const newerA = { ...prevA, title: 'Newer on A', updatedAt: 200 }
+    const liveNewerA = {
+      ...createEmptyAgentInboxState(),
+      byId: { 'shared-1': newerA },
+      hosts: { 'shared-1': 'host-a' },
+    }
+    expect(applyGuardedAgentInboxMutationResult(liveNewerA, 'host-a', confirmedA, optA)).toBe(
+      liveNewerA,
+    )
+    const sameMsA = { ...prevA, title: 'Same-ms push on A', updatedAt: confirmedA.updatedAt }
+    const liveSameMsA = {
+      ...createEmptyAgentInboxState(),
+      byId: { 'shared-1': sameMsA },
+      hosts: { 'shared-1': 'host-a' },
+    }
+    expect(applyGuardedAgentInboxMutationResult(liveSameMsA, 'host-a', confirmedA, optA)).toBe(
+      liveSameMsA,
+    )
   })
 })

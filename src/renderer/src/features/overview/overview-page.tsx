@@ -536,6 +536,7 @@ export default function OverviewPage() {
                                 now={now}
                                 onSelect={handleSelectRow}
                                 onSelectStep={handleSelectStep}
+                                onOpenInboxSender={handleOpenInboxSender}
                                 onTogglePick={togglePicked}
                                 onToggleSubs={toggleSubs}
                                 onRequestStop={(target) => setStopTargets([target])}

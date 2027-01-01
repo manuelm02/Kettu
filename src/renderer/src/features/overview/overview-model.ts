@@ -421,6 +421,7 @@ export function useOverviewModel(
   const sessionsById = useSessionsStore((s) => s.byId)
   const projects = useProjectsStore((s) => s.projects)
   const botsById = useBotsStore((s) => s.byId)
+  const botChatShown = useBotsStore((s) => s.chatShown)
   const tasksById = useTasksStore((s) => s.summaries)
   const answeredOptimistic = useInboxRequestsStore((s) => s.answeredOptimistic)
   const requestBuckets = useInboxRequestsStore((s) => s.bySession)
@@ -481,8 +482,14 @@ export function useOverviewModel(
     const allTaskIdByStepSession = buildTaskStepSessionMap(tasksById, { includeArchived: true })
     const claimedStepSessionIds = new Set<string>(taskIdByStepSession.keys())
 
-    const { senderBySession, senderByTask, senderByRoutine, senderByBot, failedInboxByRoutine } =
-      indexSendersAndFailures(inboxSenders, inboxById, sessionsById, taskIdByStepSession)
+    const { senderBySession, senderByTask, senderByRoutine, failedInboxByRoutine } =
+      indexSendersAndFailures(
+        inboxSenders,
+        inboxById,
+        sessionsById,
+        taskIdByStepSession,
+        botChatShown,
+      )
 
     const activeItems: OverviewWorkItem[] = []
     const activeSessionIds = new Set<string>()
@@ -502,9 +509,7 @@ export function useOverviewModel(
         ? { key: NO_PROJECT_GROUP_KEY, name: null }
         : resolveProject(summary.projectPath, summary.scratch, summary.projectOwner)
       const bot = entry.botId ? (botsById[entry.botId] ?? null) : null
-      const sender =
-        senderBySession.get(summary.id) ??
-        (isBotMain && bot ? (senderByBot.get(bot.id) ?? null) : null)
+      const sender = senderBySession.get(summary.id) ?? null
       activeItems.push(
         mapSessionToWorkItem(entry, proj.key, proj.name, bot, sender, clearedSessionIds),
       )
@@ -629,7 +634,12 @@ export function useOverviewModel(
       ) {
         continue
       }
-      const key = canonicalWaitingKeyForSender(sender, sessionsById, taskIdByStepSession)
+      const key = canonicalWaitingKeyForSender(
+        sender,
+        sessionsById,
+        taskIdByStepSession,
+        botChatShown,
+      )
       if (seenActiveKeys.has(key)) continue
       seenActiveKeys.add(key)
       const proj =
@@ -757,6 +767,7 @@ export function useOverviewModel(
     sessionsById,
     projects,
     botsById,
+    botChatShown,
     tasksById,
     hosts,
     awayHosts,

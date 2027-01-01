@@ -14,7 +14,7 @@ import type { RoutineView } from '@shared/routines'
 import type { AgentId } from '@shared/thread'
 import type { TaskSummary } from '@shared/workflow'
 import type { InboxRequestItem } from '@renderer/features/inbox/requests-model'
-import { useInboxUiStore } from '@renderer/features/inbox/inbox-store'
+import { inboxMessageStateKey, useInboxUiStore } from '@renderer/features/inbox/inbox-store'
 import {
   isInboxItemSessionArchived,
   useInboxSenders,
@@ -179,6 +179,7 @@ export function useOverviewInboxModel(
   const sessionsById = useSessionsStore((s) => s.byId)
   const tasksById = useTasksStore((s) => s.summaries)
   const botsById = useBotsStore((s) => s.byId)
+  const botChatShown = useBotsStore((s) => s.chatShown)
   const projects = useProjectsStore((s) => s.projects)
   const otherHosts = useOtherHosts()
   const hostName = useHostName()
@@ -231,7 +232,12 @@ export function useOverviewInboxModel(
     // Index Inbox senders by canonical key (keeping strongest waiting sender on collision).
     const senderByCanonicalKey = new Map<string, InboxSenderRow>()
     for (const sender of senders) {
-      const cKey = canonicalWaitingKeyForSender(sender, sessionsById, taskIdByStepSession)
+      const cKey = canonicalWaitingKeyForSender(
+        sender,
+        sessionsById,
+        taskIdByStepSession,
+        botChatShown,
+      )
       const prev = senderByCanonicalKey.get(cKey)
       if (!prev || (sender.hasHandOff && !sender.isMuted && !(prev.hasHandOff && !prev.isMuted))) {
         senderByCanonicalKey.set(cKey, sender)
@@ -367,7 +373,12 @@ export function useOverviewInboxModel(
     //    `seen` with an explicit clock + wake-time badge so the layout stays strictly 3 groups).
     const remainingSenders = senders.filter((sender) => {
       if (waitingSenderKeys.has(sender.key)) return false
-      const cKey = canonicalWaitingKeyForSender(sender, sessionsById, taskIdByStepSession)
+      const cKey = canonicalWaitingKeyForSender(
+        sender,
+        sessionsById,
+        taskIdByStepSession,
+        botChatShown,
+      )
       if (waitingCanonicalKeys.has(cKey)) return false
       return true
     })
@@ -378,7 +389,12 @@ export function useOverviewInboxModel(
     })
 
     const mapSenderItem = (sender: InboxSenderRow, group: 'news' | 'seen'): OverviewInboxItem => {
-      const cKey = canonicalWaitingKeyForSender(sender, sessionsById, taskIdByStepSession)
+      const cKey = canonicalWaitingKeyForSender(
+        sender,
+        sessionsById,
+        taskIdByStepSession,
+        botChatShown,
+      )
       const isSnoozed = sender.baseGroup === 'later'
       const proj =
         sender.sender.kind === 'bot'
@@ -392,7 +408,7 @@ export function useOverviewInboxModel(
       const hostLabel = multiHost || sender.hostId !== null ? hostName(sender.hostId) : null
       const replyBucket = sentReplies[sender.key]
       const lastLocalReply =
-        replyBucket && replyBucket.itemId === (sender.latest?.id ?? sender.key)
+        replyBucket && replyBucket.itemId === inboxMessageStateKey(sender.key, sender.latest?.id)
           ? replyBucket.entries[replyBucket.entries.length - 1]?.text
           : null
       const subtitle = lastLocalReply
@@ -515,6 +531,7 @@ export function useOverviewInboxModel(
     sessionsById,
     tasksById,
     botsById,
+    botChatShown,
     projects,
     otherHosts.length,
     hostName,

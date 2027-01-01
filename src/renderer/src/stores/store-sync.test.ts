@@ -35319,4 +35319,435 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       expect(replicas['cold-pf-6']?.status).toBe('ready')
     })
   })
+
+  describe('AgentInbox host ownership, delayed undo isolation, and async race guards', () => {
+    it('isolates delayed scheduleCommit overlays, rejects drifted host on flush, and scopes restored drafts/picks per host', async () => {
+      const agentInboxMod = await import('./agent-inbox')
+      const { inboxMessageStateKey, useInboxUiStore } =
+        await import('@renderer/features/inbox/inbox-store')
+      const { commitInboxAnswer } = await import('@renderer/features/inbox/inbox-bot-actions')
+      const { buildInboxSenders, inboxSenderHostKey } =
+        await import('@renderer/features/inbox/senders-model')
+
+      const HOST_A = 'host-remote-a'
+      const HOST_B = 'host-remote-b'
+      const SHARED_ID = 'ibx-shared-id'
+      const senderA = { kind: 'bot' as const, id: 'bot-ops' }
+      const senderB = { kind: 'bot' as const, id: 'bot-ops' }
+      const senderKeyA = inboxSenderHostKey(HOST_A, senderA)
+      const senderKeyB = inboxSenderHostKey(HOST_B, senderB)
+      const messageKeyA = inboxMessageStateKey(senderKeyA, SHARED_ID)
+      const messageKeyB = inboxMessageStateKey(senderKeyB, SHARED_ID)
+
+      const itemA: import('@shared/agent-inbox').AgentInboxItem = {
+        id: SHARED_ID,
+        sessionId: sessionKey(HOST_A, 's-work-a'),
+        botId: mockBotKey(HOST_A, 'bot-ops'),
+        sender: senderA,
+        kind: 'failed',
+        renderKind: 'decision',
+        title: 'Host A alert',
+        taskTitle: 'Ops alert',
+        createdAt: 1_000,
+        updatedAt: 1_000,
+        unread: true,
+        status: 'open',
+        options: [{ id: 'fix', title: 'Fix now', recommended: true }],
+      }
+      const itemB: import('@shared/agent-inbox').AgentInboxItem = {
+        id: SHARED_ID,
+        sessionId: sessionKey(HOST_B, 's-work-b'),
+        botId: mockBotKey(HOST_B, 'bot-ops'),
+        sender: senderB,
+        kind: 'failed',
+        renderKind: 'decision',
+        title: 'Host B alert',
+        taskTitle: 'Ops alert',
+        createdAt: 2_000,
+        updatedAt: 2_000,
+        unread: true,
+        status: 'open',
+        options: [{ id: 'fix', title: 'Fix now', recommended: true }],
+      }
+
+      agentInboxMod.useAgentInboxStore.setState({
+        byId: { [SHARED_ID]: itemA },
+        hosts: { [SHARED_ID]: HOST_A },
+        loadedHosts: { [HOST_A]: true },
+        mutedByHost: {},
+        supportsV2ByHost: { [HOST_A]: true },
+        loaded: true,
+        error: null,
+        remoteErrors: {},
+      })
+      useInboxUiStore.setState({
+        drafts: {},
+        itemPicks: {},
+        sentReplies: {},
+        optimisticCommits: [],
+        undoBanner: null,
+      })
+      hostAtMock.mockClear()
+
+      const savedPicks = { sub1: { choiceId: 'fix', label: 'Fix now' } }
+      const onError = vi.fn()
+      useInboxUiStore.getState().scheduleCommit({
+        senderKey: senderKeyA,
+        messageKey: messageKeyA,
+        bannerLabel: 'Replied',
+        bannerKind: 'done',
+        overlay: {
+          kind: 'done',
+          itemId: SHARED_ID,
+          answer: { option: 'fix', text: 'Host A secret note' },
+          label: 'Fix now',
+          at: 3_000,
+        },
+        savedDraft: 'Host A secret note',
+        savedPicks,
+        replyBubble: { itemId: messageKeyA, text: 'Host A secret note', expectsWork: true },
+        commit: async () => {
+          await commitInboxAnswer(
+            SHARED_ID,
+            { option: 'fix', text: 'Host A secret note' },
+            HOST_A,
+            'Fix now',
+          )
+        },
+        onError,
+      })
+
+      // Host A disconnects during the 6-second Undo window and Host B takes over the same item ID.
+      agentInboxMod.useAgentInboxStore.getState().hostClosed(HOST_A)
+      agentInboxMod.useAgentInboxStore.getState().receive({ item: itemB }, HOST_B)
+
+      // Host A's pending optimistic overlay must NEVER mark Host B's same-ID item as done.
+      const projectedDuringUndo = buildInboxSenders({
+        byId: agentInboxMod.useAgentInboxStore.getState().byId,
+        hosts: agentInboxMod.useAgentInboxStore.getState().hosts,
+        sessionsById: {},
+        botsById: {},
+        botRequestsById: {},
+        routinesById: {},
+        tasksById: {},
+        remindersById: {},
+        optimisticCommits: useInboxUiStore.getState().optimisticCommits,
+        now: 4_000,
+      })
+      expect(projectedDuringUndo.senders).toHaveLength(1)
+      expect(projectedDuringUndo.senders[0]!.hostId).toBe(HOST_B)
+      expect(projectedDuringUndo.senders[0]!.latest?.status).toBe('open')
+
+      // Flushing the delayed commit rejects without calling hostAt and restores Host A inputs ONLY
+      // under Host A's scoped key, leaving Host B's draft and picks completely isolated.
+      await useInboxUiStore.getState().flushPendingCommit()
+      expect(hostAtMock).not.toHaveBeenCalled()
+      expect(onError).toHaveBeenCalledTimes(1)
+      expect(String((onError.mock.calls[0]?.[0] as Error | undefined)?.message)).toMatch(
+        /original host/i,
+      )
+      const ui = useInboxUiStore.getState()
+      expect(ui.drafts[messageKeyA]).toBe('Host A secret note')
+      expect(ui.itemPicks[messageKeyA]).toEqual(savedPicks)
+      expect(ui.drafts[messageKeyB]).toBeUndefined()
+      expect(ui.itemPicks[messageKeyB]).toBeUndefined()
+      expect(ui.optimisticCommits).toEqual([])
+    })
+
+    it('prevents stale in-flight markRead, answer, later rollbacks, write-backs, and unarchive retries from clobbering a new host', async () => {
+      const agentInboxMod = await import('./agent-inbox')
+      const HOST_A = 'host-race-a'
+      const HOST_B = 'host-race-b'
+      const SHARED_ID = 'ibx-race-1'
+
+      const makeRaceItem = (
+        hostId: string,
+        title: string,
+        extra: Partial<import('@shared/agent-inbox').AgentInboxItem> = {},
+      ): import('@shared/agent-inbox').AgentInboxItem => ({
+        id: SHARED_ID,
+        sessionId: sessionKey(hostId, 's-work'),
+        botId: mockBotKey(hostId, 'bot-ops'),
+        sender: { kind: 'bot', id: 'bot-ops' },
+        kind: 'failed',
+        renderKind: 'decision',
+        title,
+        taskTitle: title,
+        createdAt: 1_000,
+        updatedAt: 1_000,
+        unread: true,
+        status: 'open',
+        ...extra,
+      })
+
+      const seedHostA = (item: import('@shared/agent-inbox').AgentInboxItem) => {
+        agentInboxMod.useAgentInboxStore.setState({
+          byId: { [SHARED_ID]: item },
+          hosts: { [SHARED_ID]: HOST_A },
+          loadedHosts: { [HOST_A]: true },
+          mutedByHost: {},
+          supportsV2ByHost: { [HOST_A]: true },
+          loaded: true,
+          error: null,
+          remoteErrors: {},
+        })
+      }
+
+      const deferred = <T>() => {
+        let resolve!: (value: T) => void
+        let reject!: (reason?: unknown) => void
+        const promise = new Promise<T>((res, rej) => {
+          resolve = res
+          reject = rej
+        })
+        return { promise, resolve, reject }
+      }
+
+      // 1. In-flight `answer` failure after Host A disconnects & Host B takes over -> Host B intact.
+      const itemA1 = makeRaceItem(HOST_A, 'Host A item')
+      const itemB1 = makeRaceItem(HOST_B, 'Host B item', { updatedAt: 2_000 })
+      seedHostA(itemA1)
+      const dAnswerFail = deferred<{ item: import('@shared/agent-inbox').AgentInboxItem }>()
+      hostAtMock.mockReset().mockReturnValueOnce(dAnswerFail.promise)
+
+      const pAnswerFail = agentInboxMod.useAgentInboxStore
+        .getState()
+        .answer(SHARED_ID, { option: 'fix' }, 'Fix', { expectedHostId: HOST_A })
+      agentInboxMod.useAgentInboxStore.getState().hostClosed(HOST_A)
+      agentInboxMod.useAgentInboxStore.getState().receive({ item: itemB1 }, HOST_B)
+      dAnswerFail.reject(new Error('Disconnected'))
+      await expect(pAnswerFail).rejects.toThrow(/Disconnected/)
+      expect(agentInboxMod.useAgentInboxStore.getState().byId[SHARED_ID]).toEqual(itemB1)
+      expect(agentInboxMod.useAgentInboxStore.getState().hosts[SHARED_ID]).toBe(HOST_B)
+
+      // 2. In-flight `answer` stale success after Host A disconnects & Host B takes over -> Host B intact.
+      seedHostA(itemA1)
+      const dAnswerOk = deferred<{ item: import('@shared/agent-inbox').AgentInboxItem }>()
+      hostAtMock.mockReset().mockReturnValueOnce(dAnswerOk.promise)
+      const pAnswerOk = agentInboxMod.useAgentInboxStore
+        .getState()
+        .answer(SHARED_ID, { option: 'fix' }, 'Fix', { expectedHostId: HOST_A })
+      agentInboxMod.useAgentInboxStore.getState().hostClosed(HOST_A)
+      agentInboxMod.useAgentInboxStore.getState().receive({ item: itemB1 }, HOST_B)
+      dAnswerOk.resolve({ item: { ...itemA1, status: 'done', updatedAt: 9_000 } })
+      await pAnswerOk
+      expect(agentInboxMod.useAgentInboxStore.getState().byId[SHARED_ID]).toEqual(itemB1)
+      expect(agentInboxMod.useAgentInboxStore.getState().hosts[SHARED_ID]).toBe(HOST_B)
+
+      // 3. In-flight `answer` legacy unarchive retry aborted after Host A disconnects.
+      const archivedA = makeRaceItem(HOST_A, 'Archived A', { sessionArchived: true })
+      seedHostA(archivedA)
+      const dLegacy = deferred<{ item: import('@shared/agent-inbox').AgentInboxItem }>()
+      hostAtMock.mockReset().mockReturnValueOnce(dLegacy.promise)
+      const pLegacy = agentInboxMod.useAgentInboxStore
+        .getState()
+        .answer(SHARED_ID, { text: 'Retry' }, undefined, { expectedHostId: HOST_A })
+      agentInboxMod.useAgentInboxStore.getState().hostClosed(HOST_A)
+      const unavailableErr = Object.assign(new Error('Session is no longer available'), {
+        code: 'unavailable',
+      })
+      dLegacy.reject(unavailableErr)
+      await expect(pLegacy).rejects.toThrow(/no longer available/)
+      expect(hostAtMock).toHaveBeenCalledTimes(1)
+      expect(agentInboxMod.useAgentInboxStore.getState().byId[SHARED_ID]).toBeUndefined()
+      expect(agentInboxMod.useAgentInboxStore.getState().hosts[SHARED_ID]).toBeUndefined()
+
+      // 4. In-flight `markRead` failure & stale success after takeover -> Host B stays unread & owned.
+      seedHostA(itemA1)
+      const dMarkReadFail = deferred<{ item: import('@shared/agent-inbox').AgentInboxItem }>()
+      hostAtMock.mockReset().mockReturnValueOnce(dMarkReadFail.promise)
+      const pMarkReadFail = agentInboxMod.useAgentInboxStore.getState().markRead(SHARED_ID, false)
+      agentInboxMod.useAgentInboxStore.getState().hostClosed(HOST_A)
+      agentInboxMod.useAgentInboxStore.getState().receive({ item: itemB1 }, HOST_B)
+      dMarkReadFail.reject(new Error('Transport lost'))
+      await pMarkReadFail
+      expect(agentInboxMod.useAgentInboxStore.getState().byId[SHARED_ID]).toEqual(itemB1)
+      expect(agentInboxMod.useAgentInboxStore.getState().hosts[SHARED_ID]).toBe(HOST_B)
+
+      seedHostA(itemA1)
+      const dMarkReadOk = deferred<{ item: import('@shared/agent-inbox').AgentInboxItem }>()
+      hostAtMock.mockReset().mockReturnValueOnce(dMarkReadOk.promise)
+      const pMarkReadOk = agentInboxMod.useAgentInboxStore.getState().markRead(SHARED_ID, false)
+      agentInboxMod.useAgentInboxStore.getState().hostClosed(HOST_A)
+      agentInboxMod.useAgentInboxStore.getState().receive({ item: itemB1 }, HOST_B)
+      dMarkReadOk.resolve({ item: { ...itemA1, unread: false, updatedAt: 9_000 } })
+      await pMarkReadOk
+      expect(agentInboxMod.useAgentInboxStore.getState().byId[SHARED_ID]).toEqual(itemB1)
+      expect(agentInboxMod.useAgentInboxStore.getState().hosts[SHARED_ID]).toBe(HOST_B)
+
+      // 5. In-flight `later` failure after Host A disconnects does not resurrect item, and
+      //    subsequent `later` on missing host rejects before calling hostAt.
+      seedHostA(itemA1)
+      const dLaterFail = deferred<{ item: import('@shared/agent-inbox').AgentInboxItem }>()
+      hostAtMock.mockReset().mockReturnValueOnce(dLaterFail.promise)
+      const pLaterFail = agentInboxMod.useAgentInboxStore
+        .getState()
+        .later(SHARED_ID, 60_000, { expectedHostId: HOST_A })
+      agentInboxMod.useAgentInboxStore.getState().hostClosed(HOST_A)
+      dLaterFail.reject(new Error('Closed'))
+      await expect(pLaterFail).rejects.toThrow(/Closed/)
+      expect(agentInboxMod.useAgentInboxStore.getState().byId[SHARED_ID]).toBeUndefined()
+      expect(agentInboxMod.useAgentInboxStore.getState().hosts[SHARED_ID]).toBeUndefined()
+
+      hostAtMock.mockReset()
+      await expect(
+        agentInboxMod.useAgentInboxStore
+          .getState()
+          .later(SHARED_ID, 60_000, { expectedHostId: HOST_A }),
+      ).rejects.toThrow(/no longer connected/i)
+      expect(hostAtMock).not.toHaveBeenCalled()
+
+      // 6. Overlapping markRead(false) + answer on the same host both fail -> restores pre-chain
+      //    confirmed baseline (unread: true, open) and cleans up in-flight tracking map.
+      const confirmedStart = makeRaceItem(HOST_A, 'Confirmed unread item', {
+        unread: true,
+        status: 'open',
+        updatedAt: 5_000,
+      })
+      seedHostA(confirmedStart)
+      const dReadOverlap = deferred<{ item: import('@shared/agent-inbox').AgentInboxItem }>()
+      const dAnsOverlap = deferred<{ item: import('@shared/agent-inbox').AgentInboxItem }>()
+      hostAtMock
+        .mockReset()
+        .mockReturnValueOnce(dReadOverlap.promise)
+        .mockReturnValueOnce(dAnsOverlap.promise)
+
+      const pReadOverlap = agentInboxMod.useAgentInboxStore.getState().markRead(SHARED_ID, false)
+      const pAnsOverlap = agentInboxMod.useAgentInboxStore
+        .getState()
+        .answer(SHARED_ID, { option: 'fix' }, 'Fix', { expectedHostId: HOST_A })
+      dReadOverlap.reject(new Error('markRead failed'))
+      await pReadOverlap
+      dAnsOverlap.reject(new Error('answer failed'))
+      await expect(pAnsOverlap).rejects.toThrow(/answer failed/)
+      expect(agentInboxMod.useAgentInboxStore.getState().byId[SHARED_ID]).toEqual(confirmedStart)
+      expect(agentInboxMod._getInFlightItemMutationCountForTests()).toBe(0)
+
+      // 7. Overlapping markRead(false) succeeds first while answer fails second -> rolls back to
+      //    markRead's server-confirmed unread: false baseline.
+      seedHostA(confirmedStart)
+      const dReadOk = deferred<{ item: import('@shared/agent-inbox').AgentInboxItem }>()
+      const dAnsFail2 = deferred<{ item: import('@shared/agent-inbox').AgentInboxItem }>()
+      hostAtMock
+        .mockReset()
+        .mockReturnValueOnce(dReadOk.promise)
+        .mockReturnValueOnce(dAnsFail2.promise)
+      const confirmedRead = { ...confirmedStart, unread: false, updatedAt: 5_100 }
+      const pReadOk = agentInboxMod.useAgentInboxStore.getState().markRead(SHARED_ID, false)
+      const pAnsFail2 = agentInboxMod.useAgentInboxStore
+        .getState()
+        .answer(SHARED_ID, { option: 'fix' }, 'Fix', { expectedHostId: HOST_A })
+      dReadOk.resolve({ item: confirmedRead })
+      await pReadOk
+      dAnsFail2.reject(new Error('answer failed'))
+      await expect(pAnsFail2).rejects.toThrow(/answer failed/)
+      expect(agentInboxMod.useAgentInboxStore.getState().byId[SHARED_ID]).toEqual(confirmedRead)
+      expect(agentInboxMod._getInFlightItemMutationCountForTests()).toBe(0)
+
+      // 8. Same-millisecond live server push on the same host is NOT overwritten by stale RPC reply.
+      seedHostA(confirmedStart)
+      const dSameMs = deferred<{ item: import('@shared/agent-inbox').AgentInboxItem }>()
+      hostAtMock.mockReset().mockReturnValueOnce(dSameMs.promise)
+      const pSameMs = agentInboxMod.useAgentInboxStore.getState().markRead(SHARED_ID, false)
+      const pushedSameMs = {
+        ...confirmedStart,
+        title: 'Live server push at same ms',
+        status: 'done' as const,
+        unread: false,
+        updatedAt: 5_000,
+      }
+      agentInboxMod.useAgentInboxStore.getState().receive({ item: pushedSameMs }, HOST_A)
+      dSameMs.resolve({ item: { ...confirmedStart, unread: false, updatedAt: 5_000 } })
+      await pSameMs
+      expect(agentInboxMod.useAgentInboxStore.getState().byId[SHARED_ID]).toEqual(pushedSameMs)
+      expect(agentInboxMod._getInFlightItemMutationCountForTests()).toBe(0)
+    })
+
+    it('skips post-answer markSessionUnread when another open card exists on the same session', async () => {
+      const agentInboxMod = await import('./agent-inbox')
+      const { markInboxSessionReadIfSafe } =
+        await import('@renderer/features/inbox/inbox-bot-actions')
+
+      const card1: import('@shared/agent-inbox').AgentInboxItem = {
+        id: 'ibx-same-sess-1',
+        sessionId: 's-shared-work',
+        botId: 'bot-ops',
+        sender: { kind: 'bot', id: 'bot-ops' },
+        kind: 'failed',
+        renderKind: 'decision',
+        title: 'Alert 1',
+        taskTitle: 'Alert 1',
+        createdAt: 1_000,
+        updatedAt: 1_000,
+        unread: false,
+        status: 'done',
+      }
+      const card2: import('@shared/agent-inbox').AgentInboxItem = {
+        ...card1,
+        id: 'ibx-same-sess-2',
+        title: 'Alert 2',
+        unread: true,
+        status: 'open',
+      }
+      agentInboxMod.useAgentInboxStore.setState({
+        byId: { [card1.id]: card1, [card2.id]: card2 },
+        hosts: { [card1.id]: null, [card2.id]: null },
+        loadedHosts: { local: true },
+        mutedByHost: {},
+        supportsV2ByHost: { local: true },
+        loaded: true,
+        error: null,
+        remoteErrors: {},
+      })
+      hostMock.mockReset().mockResolvedValue({})
+      hostAtMock.mockReset().mockResolvedValue({})
+
+      // Another open card exists on `s-shared-work` -> must NOT call sessions.markUnread.
+      await markInboxSessionReadIfSafe('s-shared-work', null, card1.id)
+      expect(hostMock).not.toHaveBeenCalled()
+      expect(hostAtMock).not.toHaveBeenCalled()
+
+      // Once card2 is settled, marking the session read is allowed again.
+      agentInboxMod.useAgentInboxStore.setState({
+        byId: { [card1.id]: card1, [card2.id]: { ...card2, status: 'done' } },
+        hosts: { [card1.id]: null, [card2.id]: null },
+      })
+      await markInboxSessionReadIfSafe('s-shared-work', null, card1.id)
+      expect(hostMock.mock.calls.length + hostAtMock.mock.calls.length).toBeGreaterThan(0)
+    })
+
+    it('strictly isolates unhydrated remote Bot senders from same-ID local Bots', async () => {
+      const { resolveHostScopedBot } = await import('@renderer/features/inbox/senders-model')
+      const REMOTE_HOST = 'host-remote-bot'
+      const localBot = {
+        id: 'bot-shared',
+        name: 'Local Ops Bot',
+        unread: true,
+      } as unknown as BotView
+      const remoteBot = {
+        id: mockBotKey(REMOTE_HOST, 'bot-shared'),
+        name: 'Remote Ops Bot',
+        unread: false,
+      } as unknown as BotView
+
+      // Unhydrated remote Bot must NOT fall back to local Bot sharing raw ID.
+      expect(
+        resolveHostScopedBot({ [localBot.id]: localBot }, REMOTE_HOST, [
+          mockBotKey(REMOTE_HOST, 'bot-shared'),
+          'bot-shared',
+        ]),
+      ).toEqual({ botKeyId: null, bot: null })
+
+      // Hydrated remote Bot matches strictly on its own host, and local sender never matches remote Bot.
+      expect(
+        resolveHostScopedBot({ [localBot.id]: localBot, [remoteBot.id]: remoteBot }, REMOTE_HOST, [
+          'bot-shared',
+        ]),
+      ).toEqual({ botKeyId: remoteBot.id, bot: remoteBot })
+      expect(resolveHostScopedBot({ [remoteBot.id]: remoteBot }, null, ['bot-shared'])).toEqual({
+        botKeyId: null,
+        bot: null,
+      })
+    })
+  })
 })

@@ -112,6 +112,11 @@ export interface ScheduleInboxCommitInput {
   onError: (error: unknown) => void
 }
 
+/** Host- and sender-scoped UI state key for drafts, sub-item picks, and optimistic replies. */
+export function inboxMessageStateKey(senderKey: string, itemId?: string | null): string {
+  return itemId ? `${senderKey}:${itemId}` : senderKey
+}
+
 /** Shared 6-second undo queue; flushes immediately on window close, quit, or reload. */
 export const inboxUndoQueue = new InboxUndoQueue<InboxUndoBanner>(INBOX_UNDO_MS)
 
@@ -135,13 +140,15 @@ interface InboxUiStore {
   heldUnreadSenderKey: string | null
   /** Sender clicked in New messages; kept in New messages until leaving or Mark all read. */
   heldNewsSenderKey: string | null
+  /** Bot sender currently embedding live chat; kept in chat after viewing clears `bot.unread`. */
+  heldBotChatSenderKey: string | null
   /** Whether the Seen group in the sidebar list is collapsed. */
   seenCollapsed: boolean
   /** Optimistic replies sent from Inbox keyed by senderKey, paired with the item id. */
   sentReplies: Record<string, { itemId: string; entries: OptimisticReplyEntry[] }>
-  /** Unsent reply drafts isolated per message key (`item.id` or `sender.key`). */
+  /** Unsent reply drafts isolated per host/sender-scoped message key (`${senderKey}:${item.id}`). */
   drafts: Record<string, string>
-  /** Unsent sub-item selections isolated per message key (`item.id`). */
+  /** Unsent sub-item selections isolated per host/sender-scoped message key (`${senderKey}:${item.id}`). */
   itemPicks: Record<string, Record<string, InboxSubItemPick>>
   /** Active pending / in-flight 6-second optimistic commits applied in sender projection. */
   optimisticCommits: OptimisticInboxCommit[]
@@ -177,6 +184,7 @@ interface InboxUiStore {
   closeNarrowMessage(): void
   holdSenderUnread(senderKey: string | null): void
   clearHeldNews(): void
+  setHeldBotChatSenderKey(senderKey: string | null): void
   toggleSeenCollapsed(): void
   recordReply(
     senderKey: string,
@@ -215,6 +223,7 @@ export const useInboxUiStore = create<InboxUiStore>()((set, get) => ({
   narrowOpened: false,
   heldUnreadSenderKey: null,
   heldNewsSenderKey: null,
+  heldBotChatSenderKey: null,
   seenCollapsed: false,
   sentReplies: {},
   drafts: {},
@@ -296,6 +305,9 @@ export const useInboxUiStore = create<InboxUiStore>()((set, get) => ({
   holdSenderUnread: (heldUnreadSenderKey) => set({ heldUnreadSenderKey }),
 
   clearHeldNews: () => set({ heldNewsSenderKey: null }),
+
+  setHeldBotChatSenderKey: (senderKey) =>
+    set((s) => (s.heldBotChatSenderKey === senderKey ? s : { heldBotChatSenderKey: senderKey })),
 
   toggleSeenCollapsed: () => set((s) => ({ seenCollapsed: !s.seenCollapsed })),
 

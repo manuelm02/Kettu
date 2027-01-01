@@ -51,6 +51,98 @@ export function agentInboxHostKey(hostId: string | null): string {
   return hostId === null ? 'local' : hostId
 }
 
+export type AgentInboxHostGuardFailure = 'missing' | 'mismatch'
+
+/**
+ * Validates and resolves the host owning `id` before committing an Inbox action.
+ * When `expectedHostId` is provided (e.g. captured before a delayed 6-second Undo commit), rejects
+ * missing entries (such as a disconnected remote host) or mismatched host ownership instead of
+ * falling back to the local host (`null`).
+ */
+export function resolveExpectedAgentInboxHost(
+  hosts: Readonly<Record<string, string | null>>,
+  id: string,
+  expectedHostId?: string | null,
+): { ok: true; hostId: string | null } | { ok: false; reason: AgentInboxHostGuardFailure } {
+  const hasEntry = Object.prototype.hasOwnProperty.call(hosts, id)
+  if (expectedHostId === undefined) {
+    return { ok: true, hostId: hasEntry ? (hosts[id] ?? null) : null }
+  }
+  if (!hasEntry) return { ok: false, reason: 'missing' }
+  const currentHostId = hosts[id] ?? null
+  if (currentHostId !== expectedHostId) return { ok: false, reason: 'mismatch' }
+  return { ok: true, hostId: currentHostId }
+}
+
+/** Authoritative error thrown when an Inbox action fails its expected-host ownership check. */
+export function agentInboxHostGuardError(reason: AgentInboxHostGuardFailure): Error {
+  return new Error(
+    reason === 'missing'
+      ? 'The host for this Inbox item is no longer connected.'
+      : 'This Inbox item is no longer owned by its original host.',
+  )
+}
+
+/**
+ * Whether `state` still owns `id` on `expectedHostId` (without falling back to `null` when
+ * absent). Used before applying or rolling back an asynchronous per-item mutation.
+ */
+export function isAgentInboxItemOwnedByHost(
+  state: Pick<AgentInboxStoreState, 'hosts'>,
+  id: string,
+  expectedHostId: string | null,
+): boolean {
+  return Object.prototype.hasOwnProperty.call(state.hosts, id) && state.hosts[id] === expectedHostId
+}
+
+/**
+ * Applies a server-confirmed `item` update from an in-flight mutation only while the item is still
+ * owned by `hostId` and has not been superseded by another state object on that host with an equal
+ * or newer `updatedAt` timestamp (protecting same-millisecond live pushes from stale RPC responses).
+ */
+export function applyGuardedAgentInboxMutationResult<S extends AgentInboxStoreState>(
+  state: S,
+  hostId: string | null,
+  item: AgentInboxItem,
+  optimistic: AgentInboxItem | null,
+): S {
+  if (!isAgentInboxItemOwnedByHost(state, item.id, hostId)) return state
+  const current = state.byId[item.id]
+  if (
+    optimistic !== null &&
+    current !== undefined &&
+    current !== optimistic &&
+    current.updatedAt >= item.updatedAt
+  ) {
+    return state
+  }
+  return {
+    ...state,
+    byId: { ...state.byId, [item.id]: item },
+    hosts: { ...state.hosts, [item.id]: hostId },
+  }
+}
+
+/**
+ * Rolls back an optimistic per-item mutation only if `state` still holds the exact `optimistic`
+ * object on `hostId`, preventing stale failures from resurrecting disconnected items or clobbering
+ * another host's same-ID entry.
+ */
+export function rollbackGuardedAgentInboxMutation<S extends AgentInboxStoreState>(
+  state: S,
+  id: string,
+  hostId: string | null,
+  optimistic: AgentInboxItem,
+  previous: AgentInboxItem,
+): S {
+  if (!isAgentInboxItemOwnedByHost(state, id, hostId)) return state
+  if (state.byId[id] !== optimistic) return state
+  return {
+    ...state,
+    byId: { ...state.byId, [id]: previous },
+  }
+}
+
 export function createEmptyAgentInboxState(): AgentInboxStoreState {
   return {
     byId: {},

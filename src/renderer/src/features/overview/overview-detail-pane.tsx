@@ -84,7 +84,7 @@ import { isAway, useOtherHost } from '@renderer/stores/hosts'
 import { resumeInterruptedSession } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { focusSession, registerLiveViewer, useThreadsStore } from '@renderer/stores/threads'
-import { openArtifact, openRoutine, openSession, openTask } from '@renderer/stores/view'
+import { openArtifact, openBot, openRoutine, openSession, openTask } from '@renderer/stores/view'
 import { useHostName } from '@renderer/stores/window-host'
 import { OverviewFlowGraph } from './overview-flow-graph'
 import type { OverviewWorkItem } from './overview-model'
@@ -326,6 +326,13 @@ export function OverviewDetailPane({
     return { firstPrompt, firstPromptAt, pastDecisions: pastDecisions.slice(-4).reverse() }
   }, [replica])
 
+  const canOpenFullTarget =
+    item.kind === 'flow' ||
+    item.kind === 'time' ||
+    sessionSummary !== null ||
+    item.inboxSender != null ||
+    item.bot !== null
+
   const openFullTarget = () => {
     if (item.kind === 'flow') {
       openTask(item.id)
@@ -335,12 +342,21 @@ export function OverviewDetailPane({
       openRoutine(item.id)
       return
     }
-    if (!sessionSummary) return
-    if (sessionSummary.origin === 'bot_main' && sessionSummary.bot?.botId) {
-      openBotChat(sessionSummary.bot.botId, sessionSummary.id, null)
+    if (sessionSummary) {
+      if (sessionSummary.origin === 'bot_main' && sessionSummary.bot?.botId) {
+        openBotChat(sessionSummary.bot.botId, sessionSummary.id, null)
+        return
+      }
+      openSession(sessionSummary.id, sessionSummary.projectPath)
       return
     }
-    openSession(sessionSummary.id, sessionSummary.projectPath)
+    if (item.inboxSender) {
+      onOpenInboxSender(item.inboxSender.key)
+      return
+    }
+    if (item.bot) {
+      openBot(item.bot.id)
+    }
   }
 
   const handleSendNote = async () => {
@@ -441,13 +457,20 @@ export function OverviewDetailPane({
           </button>
         )}
         <b dir="auto">{item.title}</b>
-        <button type="button" className="k-ov-pane__open" onClick={openFullTarget}>
+        <button
+          type="button"
+          className="k-ov-pane__open"
+          disabled={!canOpenFullTarget}
+          onClick={openFullTarget}
+        >
           <span>
             {isFlow
               ? t('overview.detail.openFlow')
               : item.kind === 'time'
                 ? t('overview.detail.openRoutine')
-                : t('overview.detail.openSession')}
+                : sessionSummary === null && item.inboxSender
+                  ? t('overview.detail.handleInInbox')
+                  : t('overview.detail.openSession')}
           </span>
           <Icon icon={ArrowUpRight01Icon} size={13} stroke={2} />
         </button>
